@@ -14,19 +14,19 @@
     },
     {
       "name": "EntryAbility_label",
-      "value": "Hey"
+      "value": "Xray"
     },
     {
       "name": "ControlCardAbility_label",
-      "value": "Hey Control"
+      "value": "Xray Control"
     },
     {
       "name": "ControlCardAbility_desc",
-      "value": "Hey quick control card"
+      "value": "Xray quick control card"
     },
     {
       "name": "control_card_display_name",
-      "value": "Hey Control"
+      "value": "Xray Control"
     },
     {
       "name": "control_card_desc",
@@ -78,7 +78,7 @@
     },
     {
       "name": "HeyVpnAbility_label",
-      "value": "Hey"
+      "value": "Xray"
     },
     {
       "name": "HeyVpnAbility_desc",

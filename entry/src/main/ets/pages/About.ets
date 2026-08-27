@@ -103,9 +103,9 @@ struct AboutPage {
         .height(92)
         .borderRadius(22)
         .clip(true)
-        .shadow({ radius: 24, color: AppColor.shadowBrand, offsetX: 0, offsetY: 12 })
+        .shadow({ radius: 24, color: AppColor.shadowCard, offsetX: 0, offsetY: 12 })
 
-      Text('Hey')
+      Text('Xray')
         .fontSize(FontSz.title + 4)
         .fontWeight(FontWeight.Bold)
         .fontColor(AppColor.textPrimary)

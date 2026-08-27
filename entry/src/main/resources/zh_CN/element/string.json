@@ -14,19 +14,19 @@
     },
     {
       "name": "EntryAbility_label",
-      "value": "Hey"
+      "value": "Xray"
     },
     {
       "name": "ControlCardAbility_label",
-      "value": "Hey 控制"
+      "value": "Xray 控制"
     },
     {
       "name": "ControlCardAbility_desc",
-      "value": "Hey 桌面快捷控制卡片"
+      "value": "Xray 桌面快捷控制卡片"
     },
     {
       "name": "control_card_display_name",
-      "value": "Hey 控制"
+      "value": "Xray 控制"
     },
     {
       "name": "control_card_desc",
@@ -78,7 +78,7 @@
     },
     {
       "name": "HeyVpnAbility_label",
-      "value": "Hey"
+      "value": "Xray"
     },
     {
       "name": "HeyVpnAbility_desc",

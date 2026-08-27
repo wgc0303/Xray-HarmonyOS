@@ -658,7 +658,7 @@ struct Index {
     Column() {
       // 大标题
       Row() {
-        Text('Hey')
+        Text('Xray by Harmony OS')
           .fontSize(FontSz.display)
           .fontWeight(FontWeight.Bold)
           .fontColor(AppColor.textPrimary)
