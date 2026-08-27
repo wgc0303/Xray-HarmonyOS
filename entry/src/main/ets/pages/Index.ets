@@ -115,10 +115,9 @@ struct Index {
   @State private uploadSpeed: number = 0;
   @State private downloadSpeed: number = 0;
   private lastSpeedSample: SpeedNotificationSample | null = null;
-  // 持久累计总量（跨重连/重启）。totalUpload/Download 用于显示；lastSession* 是上次看到的
-  // 本会话计数，用来算增量 + 检测重连归零。trafficTotalsLoaded 防止首帧把持久值覆盖成 0。
-  @State private totalUpload: number = 0;
-  @State private totalDownload: number = 0;
+  // 历史累计会跨连接保存；当前会话总量直接使用 this.stats，随每次 VPN 启动归零。
+  @State private historyUpload: number = 0;
+  @State private historyDownload: number = 0;
   private lastSessionUpload: number = 0;
   private lastSessionDownload: number = 0;
   private lastTrafficPersistAt: number = 0;
@@ -880,7 +879,7 @@ struct Index {
     if (this.speedEnabled) {
       Row() {
         this.TrafficCell('upload', AppColor.brand)
-        Divider().vertical(true).height(36).color(AppColor.divider)
+        Divider().vertical(true).height(54).color(AppColor.divider)
         this.TrafficCell('download', AppColor.success)
       }
       .width('100%')
@@ -891,7 +890,7 @@ struct Index {
     }
   }
 
-  // 主值=实时速度（每秒），副行=方向标签 + 累计总量。动态值一律在 builder 内部读 this.*，
+  // 主值=实时速度（每秒），副行分别显示当前会话与跨会话累计。动态值一律在 builder 内部读 this.*，
   // 不按值传参（按值传进 private @Builder 会冻结，不随 @State 刷新）。
   @Builder
   private TrafficCell(kind: string, valueColor: ResourceColor) {
@@ -907,6 +906,11 @@ struct Index {
         .fontColor(AppColor.textTertiary)
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
+      Text(this.trafficHistoryText(kind))
+        .fontSize(FontSz.caption)
+        .fontColor(AppColor.textTertiary)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
     }
     .layoutWeight(1)
     .alignItems(HorizontalAlign.Center)
@@ -918,10 +922,17 @@ struct Index {
   }
 
   private trafficTotalText(kind: string): string {
-    if (kind === 'download') {
-      return `${this.t('home.download')} ${this.formatBytes(this.totalDownload)}`;
-    }
-    return `${this.t('home.upload')} ${this.formatBytes(this.totalUpload)}`;
+    const bytes = this.status === ConnectionStatus.RUNNING
+      ? (kind === 'download' ? this.stats.downloadBytes : this.stats.uploadBytes)
+      : 0;
+    const label = kind === 'download' ? 'home.currentDownload' : 'home.currentUpload';
+    return `${this.t(label)} ${this.formatBytes(bytes)}`;
+  }
+
+  private trafficHistoryText(kind: string): string {
+    const bytes = kind === 'download' ? this.historyDownload : this.historyUpload;
+    const label = kind === 'download' ? 'home.totalDownload' : 'home.totalUpload';
+    return `${this.t(label)} ${this.formatBytes(bytes)}`;
   }
 
   // ---------------------------------------------------------------------------
@@ -1440,8 +1451,6 @@ struct Index {
     await this.refreshRuntime();
   }
 
-  // 读出持久化的累计总量与上次会话基线。必须在第一次 refreshRuntime（会触发累加）之前完成，
-  // 否则首帧会以 0 基线累加、把历史值冲掉。
   private async loadTrafficTotals(): Promise<void> {
     if (this.trafficTotalsLoaded) {
       return;
@@ -1449,12 +1458,10 @@ struct Index {
     try {
       const context = this.getUIContext().getHostContext() as common.Context;
       const totals = await TrafficTotalsStore.load(context);
-      this.totalUpload = totals.lifetimeUpload;
-      this.totalDownload = totals.lifetimeDownload;
+      this.historyUpload = totals.lifetimeUpload;
+      this.historyDownload = totals.lifetimeDownload;
       this.lastSessionUpload = totals.lastSessionUpload;
       this.lastSessionDownload = totals.lastSessionDownload;
-    } catch (error) {
-      // 读失败就从 0 起，不阻断启动
     } finally {
       this.trafficTotalsLoaded = true;
     }
@@ -2273,9 +2280,8 @@ struct Index {
     }
   }
 
-  // 把本会话的新增字节累加进持久化的历史总量。会话计数（this.stats.*）每次重连从 0 起，
-  // 所以用「当前会话计数 - 上次会话计数」算增量；若当前值比上次小，说明换了新会话（重连/
-  // 重启核），增量即为当前值本身。
+  // 当前会话计数由 VPN 数据面在每次启动时清零。历史累计只追加两次采样之间的新增量；
+  // 若当前值小于上次样本，说明已经重连，新的会话从当前值重新开始累计。
   private accumulateTraffic(): void {
     if (!this.trafficTotalsLoaded) {
       return;
@@ -2291,13 +2297,12 @@ struct Index {
     if (deltaUpload <= 0 && deltaDownload <= 0) {
       return;
     }
-    this.totalUpload += deltaUpload;
-    this.totalDownload += deltaDownload;
+    this.historyUpload += deltaUpload;
+    this.historyDownload += deltaDownload;
     this.persistTrafficTotals(false);
   }
 
-  // 持久化累计。每秒写盘太频繁，平时节流（每 10s 一次）；force=true 用于退到后台/离开页面
-  // 时立刻落盘。硬杀进程最多丢 10s 增量，对流量计数可接受。
+  // 历史累计每 10 秒落盘一次，页面隐藏时强制保存。
   private persistTrafficTotals(force: boolean): void {
     if (!this.trafficTotalsLoaded) {
       return;
@@ -2308,8 +2313,8 @@ struct Index {
     }
     this.lastTrafficPersistAt = now;
     const totals: TrafficTotals = {
-      lifetimeUpload: this.totalUpload,
-      lifetimeDownload: this.totalDownload,
+      lifetimeUpload: this.historyUpload,
+      lifetimeDownload: this.historyDownload,
       lastSessionUpload: this.lastSessionUpload,
       lastSessionDownload: this.lastSessionDownload
     };
