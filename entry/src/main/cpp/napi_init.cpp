@@ -11,6 +11,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <hilog/log.h>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <unistd.h>
@@ -361,6 +362,26 @@ bool ResponseOk(const std::string& base64Response, std::string& message)
 
 bool LoadXrayCore(std::string& message);
 
+// 设置 Xray 资源目录（geoip/geosite 所在目录），必须在首次 dlopen libxray.so 之前调用。
+// 原因有二：
+// 1. Go 运行时只在库初始化时拷贝一次 environ，之后 C 侧 setenv 的值 Go 看不到；
+// 2. c-shared 库在 dlopen 返回后另起线程异步初始化运行时，期间读取 dlopen 时捕获的
+//    environ 数组；此时再 setenv，musl 会 realloc/free 旧数组，Go 初始化线程读到野指针
+//    即 SIGSEGV（VPN 扩展进程启动 Xray 时的真机崩溃）。
+// 因此只在库未加载时 setenv 一次，加载后不再改动环境变量。
+std::mutex g_xrayAssetEnvMutex;
+bool g_xrayAssetEnvSet = false;
+
+void PrepareXrayAssetDir(const std::string& dir)
+{
+    std::lock_guard<std::mutex> lock(g_xrayAssetEnvMutex);
+    if (g_xrayAssetEnvSet || g_xrayHandle != nullptr || dir.empty()) {
+        return;
+    }
+    setenv("XRAY_LOCATION_ASSET", dir.c_str(), 1);
+    g_xrayAssetEnvSet = true;
+}
+
 bool LoadXray()
 {
     std::string message;
@@ -651,6 +672,8 @@ napi_value PingOutbound(napi_env env, napi_callback_info info)
     }
 
     std::string message;
+    // 新版 libXray 的 ping 不再从请求取 datDir，需在首次加载核心前设置资源目录。
+    PrepareXrayAssetDir(datDir);
 
     // 并发测速时每个 ping 用独立的 socks 端口，按端口区分配置文件名，避免多个并发
     // ping 同时写同一个文件互相覆盖（旧实现固定 PING_CONFIG_FILE 会造成串行/串读）。
@@ -669,10 +692,6 @@ napi_value PingOutbound(napi_env env, napi_callback_info info)
     if (!WriteTextFile(configPath, config, message)) {
         return CreatePingResult(env, false, -1, message);
     }
-
-    // 新版 libXray 的 ping 不再从请求取 datDir，故在此设置 geo 资源目录，
-    // 保证 geoip/geosite 解析与旧行为一致。
-    setenv("XRAY_LOCATION_ASSET", datDir.c_str(), 1);
 
     std::ostringstream payload;
     payload << "{\"configPath\":\"" << JsonEscape(configPath) << "\","
@@ -1021,14 +1040,16 @@ napi_value StartXray(napi_env env, napi_callback_info info)
         return CreateResult(env, true, "Xray already running.");
     }
 
-    if (!LoadXray()) {
-        g_xrayRunning.store(false);
-        return CreateResult(env, false, g_lastMessage);
-    }
-
     std::string workDir = argc >= 2 ? GetStringArg(env, args[1]) : "";
     if (workDir.empty()) {
         return CreateResult(env, false, "Missing native work directory for Xray config.");
+    }
+    // 新版 libXray 的 runXrayFromJson 不再从请求取 datDir，需在首次加载核心前设置资源目录。
+    PrepareXrayAssetDir(workDir);
+
+    if (!LoadXray()) {
+        g_xrayRunning.store(false);
+        return CreateResult(env, false, g_lastMessage);
     }
 
     std::string message;
@@ -1036,9 +1057,6 @@ napi_value StartXray(napi_env env, napi_callback_info info)
         g_xrayRunning.store(false);
         return CreateResult(env, false, message);
     }
-
-    // 新版 libXray 的 runXrayFromJson 不再从请求取 datDir，故在此设置 geo 资源目录。
-    setenv("XRAY_LOCATION_ASSET", workDir.c_str(), 1);
 
     std::ostringstream payload;
     payload << "{\"configJSON\":\"" << JsonEscape(config) << "\"}";
