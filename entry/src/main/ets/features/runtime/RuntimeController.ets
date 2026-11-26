@@ -11,6 +11,7 @@ import { clearCoreLog, readCoreLogEntries } from '../../services/CoreLogReader';
 import { LogEntry, normalizeLogLevel } from '../logs/LogModel';
 import { fetchRemoteIpInfo, RemoteIpInfoResult } from '../../services/RemoteIpInfo';
 import { measureRuntimeProfileDelay, RuntimeDelayResult } from '../../services/RuntimeDelay';
+import { DELAY_STATUS_UDP_ONLY } from '../../services/DelayTester';
 import { connectionStatusBackground, connectionStatusColor, formatClockTime, formatDuration } from '../../utils/Formatters';
 import { formatOne, localizedConnectionStatus, localizeCoreMessage, localizeDiagnosticHeartbeat } from '../../utils/LocalizationPresenter';
 
@@ -284,7 +285,7 @@ export class RuntimeController {
     if (delayResult === null) {
       return;
     }
-    if (delayResult.ok || delayResult.status === 'unsupported-config') {
+    if (delayResult.ok || delayResult.status === 'unsupported-config' || delayResult.status === DELAY_STATUS_UDP_ONLY) {
       await this.appendRemoteIpInfo(profile, settings, language, startedAt);
     }
   }
@@ -319,11 +320,11 @@ export class RuntimeController {
     }
     this.connectionDelayTesting = false;
     this.connectionDelayMs = delayResult.ok ? delayResult.delayMs : -1;
-    // unsupported-config 不算失败：该配置形态本就不支持测速，胶囊保持「未测」而非报错。
-    this.connectionDelayFailed = !delayResult.ok && delayResult.status !== 'unsupported-config';
+    // 不可测的 UDP 节点与 unsupported-config 都是中性状态，不能误显示为连接失败。
+    this.connectionDelayFailed = !delayResult.ok && delayResult.status !== 'unsupported-config' && delayResult.status !== DELAY_STATUS_UDP_ONLY;
     if (delayResult.ok) {
       this.appendLog(formatOne(language, 'log.connectionDelay', 'delay', delayResult.delayMs.toString()));
-    } else if (delayResult.status !== 'unsupported-config') {
+    } else if (delayResult.status !== 'unsupported-config' && delayResult.status !== DELAY_STATUS_UDP_ONLY) {
       this.appendLog(formatOne(language, 'log.connectionDelayError', 'error', delayResult.status));
     }
     return delayResult;

@@ -1,4 +1,5 @@
 import { common } from '@kit.AbilityKit';
+import { DELAY_STATUS_UDP_ONLY } from '../services/DelayTester';
 import { DEFAULT_LANGUAGE, translate } from '../core/I18n';
 import { shouldExposeLocalHttpProxy } from '../core/LocalProxy';
 import { AppLanguage, ProxyNode, SubscriptionGroup } from '../core/Profile';
@@ -449,6 +450,9 @@ struct SubscriptionDetailPage {
     }
     if (node.delayMs >= 0) {
       return this.f1('node.delay.ms', 'value', node.delayMs.toString());
+    }
+    if (node.delayStatus === DELAY_STATUS_UDP_ONLY) {
+      return this.t('node.delay.udpOnly');
     }
     if (node.delayStatus.length > 0) {
       return this.t('node.delay.failed');

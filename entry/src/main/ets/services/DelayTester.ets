@@ -153,6 +153,13 @@ export class DelayTester {
   }
 
   static async measureNodeOutbound(outboundJson: string, datDir: string, url: string, timeoutMs: number = 8000, configType?: XrayConfigType, socksPort: number = DELAY_TEST_SOCKS_PORT): Promise<DelayTestResult> {
+    // Hysteria2 / TUIC / AnyTLS 由 sing-box 建链，其中 Hysteria2、TUIC 的服务端口
+    // 通常只接受 QUIC/UDP。不能把它们拿去做 TCP connect：那只能证明 UDP 端口没有
+    // TCP 监听，不能说明节点不可用。sing-box 目前也没有为单节点测速暴露临时实例 API，
+    // 因而统一返回中性状态，避免把可用节点标红为“测速失败”。
+    if (DelayTester.singboxOnlyTcpTarget(outboundJson) !== null) {
+      return { ok: false, delayMs: -1, status: DELAY_STATUS_UDP_ONLY };
+    }
     // 用户未填探测地址时，测到服务器的 TCP 握手时延，不向任何第三方端点发请求。
     if (url.trim().length === 0) {
       const target = DelayTester.outboundTcpTarget(outboundJson);
@@ -160,19 +167,6 @@ export class DelayTester {
         return { ok: false, delayMs: -1, status: 'no-test-url' };
       }
       return DelayTester.measureTcp(target.address, target.port, timeoutMs);
-    }
-    // anytls / tuic / hysteria2 等 sing-box 独有协议 Xray 核心没有对应 outbound，
-    // native 测速（建临时 Xray + ping）必然失败。先尝试到节点服务器的 TCP 握手：
-    // 少数把伪装站点开在同端口的服务器能借此测出 RTT；但 hysteria2/tuic 走 QUIC/UDP，
-    // 端口通常只监听 UDP，TCP 握手会失败。此时不误报为"失败"（节点实际能用），
-    // 而是返回中性状态 DELAY_STATUS_UDP_ONLY，由 UI 显示中性文案。
-    const singboxTarget = DelayTester.singboxOnlyTcpTarget(outboundJson);
-    if (singboxTarget !== null) {
-      const tcpResult = await DelayTester.measureTcp(singboxTarget.address, singboxTarget.port, timeoutMs);
-      if (tcpResult.ok) {
-        return tcpResult;
-      }
-      return { ok: false, delayMs: -1, status: DELAY_STATUS_UDP_ONLY };
     }
     const timeoutSeconds = Math.max(1, Math.floor(timeoutMs / 1000));
     let result: NativePingResult;

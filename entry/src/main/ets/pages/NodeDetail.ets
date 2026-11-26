@@ -16,6 +16,7 @@ import { PageHeader } from '../shell/PageHeader';
 import { AppRoute } from '../shell/AppRoute';
 import { formatOne } from '../utils/LocalizationPresenter';
 import { AppColor, FontSz, Radius, Space } from '../theme/Theme';
+import { DELAY_STATUS_UDP_ONLY } from '../services/DelayTester';
 
 interface NodeDetailParams {
   nodeId?: string;
@@ -531,6 +532,9 @@ struct NodeDetailPage {
     if (this.node.delayMs >= 0 && this.node.delayTestAt > 0) {
       return this.node.delayMs.toString();
     }
+    if (this.node.delayStatus === DELAY_STATUS_UDP_ONLY) {
+      return this.t('node.delay.udpOnly');
+    }
     return '—';
   }
 
@@ -551,6 +555,9 @@ struct NodeDetailPage {
         return AppColor.warning;
       }
       return AppColor.danger;
+    }
+    if (node.delayStatus === DELAY_STATUS_UDP_ONLY) {
+      return AppColor.textTertiary;
     }
     if (node.delayStatus.length > 0) {
       return AppColor.danger;

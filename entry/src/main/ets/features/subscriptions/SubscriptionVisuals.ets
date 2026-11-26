@@ -8,6 +8,7 @@
  */
 import { ProxyNode } from '../../core/Profile';
 import { AppColor } from '../../theme/Theme';
+import { DELAY_STATUS_UDP_ONLY } from '../../services/DelayTester';
 
 /** 头像调色板：给每个来源一个稳定的品牌色。 */
 const AVATAR_COLORS: Array<string> = ['#5B6CF0', '#16A34A', '#8B5CF6', '#0EA5E9', '#E0457B', '#D97706', '#0D9488'];
@@ -58,6 +59,9 @@ export function nodeDelayLevel(node: ProxyNode): NodeDelayLevel {
       return 'warn';
     }
     return 'bad';
+  }
+  if (node.delayStatus === DELAY_STATUS_UDP_ONLY) {
+    return 'pending';
   }
   if (node.delayStatus.length > 0) {
     return 'bad';
