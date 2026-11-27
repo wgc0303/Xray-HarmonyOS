@@ -5,14 +5,14 @@ import { IconButton } from '../components/IconButton';
 import { DEFAULT_LANGUAGE, translate } from '../core/I18n';
 import { BOTTOM_SAFE_HEIGHT_KEY, TOP_SAFE_HEIGHT_KEY } from '../core/Immersive';
 import { shouldExposeLocalHttpProxy } from '../core/LocalProxy';
-import { AppLanguage, AppSettings, ConnectionStatus, normalizeHomeDelayTestInterval, normalizeRealPingConcurrency, ProxyNode, resolveDelayTestUrl, RuntimeStats, SubscriptionGroup, SubscriptionProfile } from '../core/Profile';
-import { CoreSelectionStore, requiredCoreForProtocol, CORE_TYPE_SINGBOX } from '../core/CoreSelection';
-import { DELAY_TEST_BATCH_PORT_BASE, LOCAL_HTTP_PROXY_PORT, normalizeOutboundInput } from '../core/XrayConfig';
+import { AppLanguage, AppSettings, ConnectionStatus, normalizeHomeDelayTestInterval, normalizeRealPingConcurrency, ProxyNode, RuntimeStats, SubscriptionGroup, SubscriptionProfile } from '../core/Profile';
+import { DELAY_TEST_BATCH_PORT_BASE, LOCAL_HTTP_PROXY_PORT } from '../core/XrayConfig';
 import { DeepLinkControlAction, DeepLinkIntent, parseDeepLink, subscriptionNameFromDeepLink } from '../core/DeepLink';
 import { consumeRuntimeSettingsRestartDecision, markRuntimeSettingsRestartNeeded } from '../core/SettingsChange';
 import { resolveImportedNodeName } from '../core/ImportedNodeNames';
 import { shouldShowProxySharingStartWarning } from '../core/ProxySharingWarning';
 import { DelayTester, DelayTestResult, DELAY_STATUS_UDP_ONLY } from '../services/DelayTester';
+import { measureRuntimeOutboundDelay } from '../services/RuntimeDelay';
 import { convertNativeShareTextToOutbounds } from '../services/NativeShareConverter';
 import { CONTROL_CARD_MANAGER } from '../services/ControlCardManager';
 import { calculateSpeedNotificationRates, sampleSpeedNotificationStats, SpeedNotificationSample } from '../core/SpeedNotification';
@@ -122,7 +122,7 @@ struct Index {
   private lastSessionDownload: number = 0;
   private lastTrafficPersistAt: number = 0;
   private trafficTotalsLoaded: boolean = false;
-  @State private speedEnabled: boolean = false;
+  @State private speedEnabled: boolean = true;
   @State private groupAllDisplay: boolean = false;
   @State private doubleColumnDisplay: boolean = false;
   @State private allGroupsSelected: boolean = false;
@@ -159,6 +159,9 @@ struct Index {
   private async refreshFromStorage(): Promise<void> {
     await this.loadSettings();
     await this.loadNodes();
+    if (this.currentTab === 1) {
+      this.triggerAutoTestNodesOnEnter();
+    }
     await this.handlePendingRuntimeSettingsRestart();
     await this.handlePendingAutoStartupLaunch();
     await this.handlePendingSharedTextImport();
@@ -617,6 +620,9 @@ struct Index {
     .divider({ strokeWidth: 0.5, color: AppColor.divider })
     .onChange((index: number) => {
       this.currentTab = index;
+      if (index === 1) {
+        this.triggerAutoTestNodesOnEnter();
+      }
     })
     .backgroundColor(AppColor.bg)
     .width('100%')
@@ -1442,6 +1448,9 @@ struct Index {
   private async loadInitialState(): Promise<void> {
     await this.loadSettings();
     await this.loadNodes();
+    if (this.currentTab === 1) {
+      this.triggerAutoTestNodesOnEnter();
+    }
     await this.handlePendingAutoStartupLaunch();
     await this.handlePendingSharedTextImport();
     await this.handlePendingDeepLink();
@@ -1528,46 +1537,12 @@ struct Index {
     }
   }
 
-  // 手动点连接时：若当前内核跑不了该节点协议（如 Xray 内核 + anytls/tuic/hysteria2），
-  // 弹窗征询是否用所需内核建立本次连接（仅本次生效，不改全局内核设置）；确认后照常连接，
-  // ConnectionController 会为这些协议强制切到 sing-box。
+  // 手动点连接时直接连接：ConnectionController 会根据节点协议/传输层自动无感选择兼容内核，不再弹窗打断。
   private async confirmCoreSwitchAndConnect(): Promise<void> {
     if (this.isBusy()) {
       return;
     }
-    const context = this.getUIContext().getHostContext() as common.Context;
-    const currentCore = await CoreSelectionStore.load(context);
-    // 用当前待连接的 outbound 推协议（与 ConnectionController 判定 forceSingbox 的口径一致），
-    // 不依赖 this.nodes 是否包含当前节点（当前节点是全局值，可能不在正浏览的组里）。
-    const protocol = normalizeOutboundInput(this.outboundJson).protocol;
-    const requiredCore = requiredCoreForProtocol(currentCore, protocol);
-    if (requiredCore === null) {
-      await this.startConnection();
-      return;
-    }
-    const coreLabel = requiredCore === CORE_TYPE_SINGBOX ? 'sing-box' : 'Xray';
-    AlertDialog.show({
-      title: this.t('coreSwitch.title'),
-      message: this.f2('coreSwitch.message', 'protocol', protocol.toUpperCase(), 'core', coreLabel),
-      autoCancel: true,
-      alignment: DialogAlignment.Bottom,
-      offset: { dx: 0, dy: -20 },
-      primaryButton: {
-        value: this.t('coreSwitch.confirm'),
-        fontColor: AppColor.onBrand,
-        backgroundColor: AppColor.brand,
-        action: () => {
-          this.startConnection();
-        }
-      },
-      secondaryButton: {
-        value: this.t('action.cancel'),
-        fontColor: AppColor.textSecondary,
-        backgroundColor: AppColor.bg,
-        action: () => {
-        }
-      }
-    });
+    await this.startConnection();
   }
 
   private async startConnection(): Promise<void> {
@@ -1891,13 +1866,27 @@ struct Index {
     }
   }
 
-  private async testVisibleNodeDelay(mode: NodeDelayTestMode = 'real'): Promise<void> {
+  private triggerAutoTestNodesOnEnter(): void {
     if (this.delayTesting) {
-      // 已有一轮测速在跑：给出提示，避免点击"完全没反应"被误判为功能坏掉（BUG-002）。
-      try {
-        this.getUIContext().getPromptAction().showToast({ message: this.t('home.delayTesting') });
-      } catch (err) {
-        // ignore
+      return;
+    }
+    if (this.visibleNodes().length === 0) {
+      return;
+    }
+    this.testVisibleNodeDelay('real', true).catch((_error: Object) => {
+      // handled internally by testVisibleNodeDelay
+    });
+  }
+
+  private async testVisibleNodeDelay(mode: NodeDelayTestMode = 'real', silentWhenBusy: boolean = false): Promise<void> {
+    if (this.delayTesting) {
+      if (!silentWhenBusy) {
+        // 已有一轮测速在跑：给出提示，避免点击"完全没反应"被误判为功能坏掉（BUG-002）。
+        try {
+          this.getUIContext().getPromptAction().showToast({ message: this.t('home.delayTesting') });
+        } catch (err) {
+          // ignore
+        }
       }
       return;
     }
@@ -1938,7 +1927,7 @@ struct Index {
     }
     SHARED_RUNTIME_CONTROLLER.appendLog(this.f1('log.delayTestingNode', 'name', `×${targets.length}`));
 
-    const url = resolveDelayTestUrl(this.currentSettings.delayTestUrl);
+    const delayTestUrl = this.currentSettings.delayTestUrl;
     const datDir = context.filesDir;
     // 每个并发 ping 会起一个临时 Xray 实例（比 TCP socket 重得多），把并发上限收紧到
     // 32 防 OOM。槽 w 固定用端口 base+w：槽内顺序处理，故并发的 ping 不会撞端口。
@@ -1969,7 +1958,7 @@ struct Index {
           return;
         }
         const node = targets[index];
-        const result = await DelayTester.measureNodeOutbound(node.outboundJson, datDir, url, 8000, node.configType, slotPort);
+        const result = await measureRuntimeOutboundDelay(node.outboundJson, datDir, delayTestUrl, 8000, node.configType, slotPort);
         // 逐个更新：该节点一测完立即刷新它那一行（内存态，含"全部"视图）。
         this.markNodeDelay(node.id, result.ok ? result.delayMs : -1, result.ok ? 'ok' : result.status, Date.now());
         pending.push({
@@ -2049,8 +2038,7 @@ struct Index {
   }
 
   private async measureNodeRealDelay(node: ProxyNode, context: common.Context, timeoutMs: number): Promise<DelayTestResult> {
-    const url = resolveDelayTestUrl(this.currentSettings.delayTestUrl);
-    return DelayTester.measureNodeOutbound(node.outboundJson, context.filesDir, url, timeoutMs, node.configType);
+    return measureRuntimeOutboundDelay(node.outboundJson, context.filesDir, this.currentSettings.delayTestUrl, timeoutMs, node.configType);
   }
 
   private async measureNodeDelayBatch(batch: Array<ProxyNode>, context: common.Context, mode: NodeDelayTestMode): Promise<Array<NodeDelayBatchResult>> {

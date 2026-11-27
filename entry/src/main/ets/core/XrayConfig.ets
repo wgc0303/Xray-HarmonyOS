@@ -7,6 +7,7 @@ import { isSupportedShareLink, isWireguardConfigFile, parseShareLinkToOutboundJs
 import { DEFAULT_CORE_LOG_LEVEL, normalizeCoreLogLevel, normalizeFragmentPackets, normalizeHysteria2Security, normalizeMuxXudpQuic, normalizeStreamAlpnWithFallback, normalizeXhttpMode } from './ProtocolOptions';
 import { isSingboxOnlyProtocol } from './CoreSelection';
 import { coerceRealitySafeFingerprint } from './RealityFingerprint';
+import { migrateKcpStreamSettingsForRuntime } from './KcpTransport';
 
 interface XrayOutbound {
   protocol?: string;
@@ -898,8 +899,27 @@ function validateOutboundObject(outbound: XrayOutbound): ValidationResult {
   };
 }
 
+function isSingboxFullConfigRecord(record: Record<string, Object>): boolean {
+  if (record['route'] !== undefined || Array.isArray(record['endpoints'])) {
+    return true;
+  }
+  const outbounds = record['outbounds'];
+  if (Array.isArray(outbounds) && outbounds.length > 0) {
+    const first = outbounds[0] as Record<string, Object>;
+    if (first !== null && typeof first === 'object' && typeof first['type'] === 'string' && first['protocol'] === undefined) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function validateFullConfigObject(config: XrayFullConfig): ValidationResult {
-  if (!Array.isArray(config.inbounds)) {
+  const record = config as Object as Record<string, Object>;
+  const isSingboxFull = isSingboxFullConfigRecord(record);
+  const hasEndpoints = Array.isArray(record['endpoints']) && (record['endpoints'] as Array<Object>).length > 0;
+  const hasOutbounds = Array.isArray(config.outbounds) && config.outbounds.length > 0;
+
+  if (!isSingboxFull && !Array.isArray(config.inbounds)) {
     return {
       valid: false,
       message: '完整配置缺少 inbounds 数组。',
@@ -909,7 +929,7 @@ function validateFullConfigObject(config: XrayFullConfig): ValidationResult {
     };
   }
 
-  if (!Array.isArray(config.outbounds) || config.outbounds.length === 0) {
+  if (!hasOutbounds && !(isSingboxFull && hasEndpoints)) {
     return {
       valid: false,
       message: '完整配置缺少 outbounds 数组。',
@@ -921,7 +941,7 @@ function validateFullConfigObject(config: XrayFullConfig): ValidationResult {
 
   return {
     valid: true,
-    message: '完整 Xray 配置校验通过。',
+    message: isSingboxFull ? '完整 sing-box 配置校验通过。' : '完整 Xray 配置校验通过。',
     protocol: 'custom',
     normalizedJson: JSON.stringify(config, null, 2),
     configType: 'full'
@@ -935,7 +955,9 @@ function isFullConfigCandidate(value: Object): boolean {
   const record = value as Record<string, Object>;
   return record['inbounds'] !== undefined ||
     record['outbounds'] !== undefined ||
+    record['endpoints'] !== undefined ||
     record['routing'] !== undefined ||
+    record['route'] !== undefined ||
     record['dns'] !== undefined ||
     record['log'] !== undefined;
 }
@@ -1253,6 +1275,7 @@ function stripFullConfigProfileMetadata(configJson: string): string {
 
 function applyOutboundRuntimeSettings(outbound: XrayOutbound, settings: AppSettings | undefined): void {
   stripOutboundProfileMetadata(outbound);
+  applyKcpFinalMaskMigration(outbound);
   applyXhttpModeParity(outbound);
   applyTlsServerNameFallbackParity(outbound);
   applyPinnedCertificateAllowInsecureParity(outbound);
@@ -1465,6 +1488,15 @@ function disableAllowInsecureWhenPinned(value: Object | string | number | boolea
   }
 }
 
+function applyKcpFinalMaskMigration(outbound: XrayOutbound): void {
+  if (outbound.streamSettings === undefined) {
+    return;
+  }
+  const streamSettings = outbound.streamSettings as Record<string, Object | string | number | boolean | undefined>;
+  migrateKcpStreamSettingsForRuntime(streamSettings);
+  outbound.streamSettings = streamSettings as Object;
+}
+
 function shouldApplyMux(outbound: XrayOutbound): boolean {
   const protocol = outbound.protocol?.toLowerCase() ?? '';
   if (protocol === 'shadowsocks' || protocol === 'socks' || protocol === 'http' || protocol === 'trojan' ||
@@ -1472,7 +1504,8 @@ function shouldApplyMux(outbound: XrayOutbound): boolean {
     return false;
   }
   const streamSettings = outbound.streamSettings as Record<string, Object | string | number | boolean | undefined> | undefined;
-  if (streamSettings !== undefined && streamSettings['network'] === 'xhttp') {
+  const network = typeof streamSettings?.['network'] === 'string' ? (streamSettings['network'] as string).toLowerCase() : '';
+  if (network === 'xhttp' || network === 'kcp' || network === 'mkcp') {
     return false;
   }
   return true;
@@ -1970,9 +2003,8 @@ export function buildDelayTestConfig(configJson: string, socksPort: number = DEL
   }
 
   const outbound = parseOutbound(validation.normalizedJson);
-  if (outbound.tag === undefined || outbound.tag.length === 0) {
-    outbound.tag = 'proxy';
-  }
+  // 测速配置只有一个目标出站，统一设为 'proxy'，避免节点自带自定义 tag 时与路由/测速目标失配。
+  outbound.tag = 'proxy';
   applyDelayTestOutboundSettings(outbound);
   return buildDelayTestConfigFromOutbounds([outbound], socksPort);
 }
@@ -2056,6 +2088,7 @@ function applyDelayTestOutboundsSettings(outbounds: Array<XrayOutbound>): void {
 
 function applyDelayTestOutboundSettings(outbound: XrayOutbound): void {
   stripOutboundProfileMetadata(outbound);
+  applyKcpFinalMaskMigration(outbound);
   applyXhttpModeParity(outbound);
   applyTlsServerNameFallbackParity(outbound);
   applyPinnedCertificateAllowInsecureParity(outbound);

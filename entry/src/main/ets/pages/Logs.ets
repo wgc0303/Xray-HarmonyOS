@@ -48,7 +48,7 @@ struct LogsPage {
   @State private levelFilter: LogLevelFilter = 'all';
   @State private paused: boolean = false;
   @State private stats: RuntimeStats = EMPTY_STATS;
-  @State private speedEnabled: boolean = false;
+  @State private speedEnabled: boolean = true;
   // 运行内核名,随所选内核显示 Xray / sing-box(预览)。
   @State private coreLabel: string = 'Xray';
 

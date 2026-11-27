@@ -1,4 +1,5 @@
 import { XrayConfigType } from './Profile';
+import { formatProtocolEndpointName, isGenericNodeTag } from './ImportedNodeNames';
 
 export function defaultJsonConfigNodeName(configType?: XrayConfigType): string {
   if (configType === 'full') {
@@ -18,22 +19,28 @@ export function resolveJsonConfigNodeName(configJson: string, configType?: XrayC
   try {
     const obj = JSON.parse(configJson) as Record<string, Object>;
     const tag = stringField(obj, 'tag');
-    if (tag.length > 0) {
+    if (!isGenericNodeTag(tag)) {
       return tag;
     }
     if (configType === 'full' || configType === 'proxy-chain' || configType === 'policy-group') {
       const remarks = stringField(obj, 'remarks');
-      if (remarks.length > 0) {
+      if (!isGenericNodeTag(remarks)) {
         return remarks;
       }
       const name = stringField(obj, 'name');
-      if (name.length > 0) {
+      if (!isGenericNodeTag(name)) {
         return name;
       }
     }
-  } catch (error) {
+  } catch (_error) {
   }
-  return trimmedFallback.length > 0 ? trimmedFallback : defaultJsonConfigNodeName(configType);
+  if (configType === undefined || configType === 'outbound' || configType === 'full') {
+    const endpointName = formatProtocolEndpointName(configJson);
+    if (endpointName.length > 0) {
+      return endpointName;
+    }
+  }
+  return !isGenericNodeTag(trimmedFallback) ? trimmedFallback : defaultJsonConfigNodeName(configType);
 }
 
 function stringField(obj: Record<string, Object>, key: string): string {

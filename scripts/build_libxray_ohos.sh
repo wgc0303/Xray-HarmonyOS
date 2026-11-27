@@ -45,11 +45,11 @@ LIBXRAY_REPO="${LIBXRAY_REPO:-https://github.com/XTLS/libXray.git}"
 EXPORTS_FILE="${WORK_DIR}/libxray.exports"
 GO_LDFLAGS_DEFAULT="-s -w -checklinkname=0 -linkmode external -extldflags \"-Wl,--version-script=${EXPORTS_FILE} -Wl,-z,lazy\""
 
-# OHOS Go 工具链（star4277/ohos-go v1.26.5-beta1，go1.26.5，带 openharmony 端口 + TLSDESC）
-# 与钉定的 libXray 版本。老 go1.24.5 fork（openharmony-sig）已封顶、编不动新核，
-# 换 go1.26 工具链后解锁 libXray 主线。覆盖请设 OHOS_GO_FORK / LIBXRAY_PIN。
-OHOS_GO_FORK="${OHOS_GO_FORK:-${HOME}/hey-ohos-build/ohos-go-1.26.5}"
-LIBXRAY_PIN="${LIBXRAY_PIN:-v26.7.28}"
+# OHOS Go 工具链（star4277/ohos-go go1.27.4-ohos，带 openharmony 端口 + TLSDESC）
+# 与钉定的 libXray 提交（API v3，匹配 napi_init.cpp 的 runXray / pingBatch 协议）。
+# 覆盖请设 OHOS_GO_FORK / LIBXRAY_PIN / XRAY_CORE_SRC（指向本地 Xray-core 源码目录）。
+OHOS_GO_FORK="${OHOS_GO_FORK:-${HOME}/hey-ohos-build/ohos-go}"
+LIBXRAY_PIN="${LIBXRAY_PIN:-6e33510}"
 
 mkdir -p "${WORK_DIR}" "${OUT_DIR}"
 rm -rf "${SRC_DIR}"
@@ -103,6 +103,15 @@ cd "${SRC_DIR}"
 if [[ ! -f cgo_bridge/main.go ]]; then
   echo "ERROR: 未找到 ${SRC_DIR}/cgo_bridge/main.go（libXray 版本过旧？需 v26.7.28+）" >&2
   exit 1
+fi
+
+if [[ -n "${XRAY_CORE_SRC:-}" ]]; then
+  if [[ ! -f "${XRAY_CORE_SRC}/go.mod" ]]; then
+    echo "ERROR: XRAY_CORE_SRC=${XRAY_CORE_SRC} 下未找到 go.mod" >&2
+    exit 1
+  fi
+  go mod edit -replace="github.com/xtls/xray-core=${XRAY_CORE_SRC}"
+  go mod tidy
 fi
 
 # ── gvisor fdbased Fstat 补丁（尽力而为）────────────────────────────────────────────
@@ -171,8 +180,10 @@ go build \
   -o "${OUT_DIR}/libxray.so" \
   ./cgo_bridge
 
-# 撤掉构建期注入的 gvisor replace（若有），保持 SRC 干净。
+XRAY_CORE_DIR="${XRAY_CORE_SRC:-$(go list -m -f '{{.Dir}}' github.com/xtls/xray-core 2>/dev/null || true)}"
+# 撤掉构建期注入的 replace（若有），保持 SRC 干净。
 go mod edit -dropreplace="gvisor.dev/gvisor" 2>/dev/null || true
+go mod edit -dropreplace="github.com/xtls/xray-core" 2>/dev/null || true
 
 echo "Built ${OUT_DIR}/libxray.so (GOOS=openharmony)"
 
@@ -182,7 +193,6 @@ echo "Built ${OUT_DIR}/libxray.so (GOOS=openharmony)"
 # 历史上 GOOS=android 的库冷调 CGoXrayVersion 会 SIGSEGV；openharmony(fork) 路线已无此问题，
 # 但保留“构建期戳常量”做法仍可避免一次原生冷调用，且更省事。
 CORE_INFO_FILE="${ROOT_DIR}/entry/src/main/ets/core/CoreInfo.ets"
-XRAY_CORE_DIR="$(go list -m -f '{{.Dir}}' github.com/xtls/xray-core 2>/dev/null || true)"
 CORE_GO="${XRAY_CORE_DIR}/core/core.go"
 if [[ -n "${XRAY_CORE_DIR}" && -f "${CORE_GO}" ]]; then
   VX="$(grep -E 'Version_x[[:space:]]+byte' "${CORE_GO}" | grep -oE '[0-9]+' | head -1)"

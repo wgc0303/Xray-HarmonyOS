@@ -29,6 +29,10 @@ export function isSingboxCore(value: CoreType | string | undefined): boolean {
 // Xray 会因找不到 outbound handler 而启动失败。
 const SINGBOX_ONLY_PROTOCOLS: Array<string> = ['anytls', 'tuic', 'hysteria2'];
 
+// 仅 Xray 内核支持的传输层：sing-box 端未实现或已移除（如 mKCP / XHTTP / SplitHTTP / QUIC）。
+// 即使全局内核选了 sing-box，遇到这些传输层也自动切回 Xray 无感连接。
+const XRAY_ONLY_NETWORKS: Array<string> = ['kcp', 'mkcp', 'xhttp', 'splithttp', 'quic'];
+
 export function isSingboxOnlyProtocol(protocol: string | undefined): boolean {
   if (protocol === undefined) {
     return false;
@@ -36,14 +40,132 @@ export function isSingboxOnlyProtocol(protocol: string | undefined): boolean {
   return SINGBOX_ONLY_PROTOCOLS.indexOf(protocol.trim().toLowerCase()) >= 0;
 }
 
+export function isXrayOnlyNetwork(network: string | undefined): boolean {
+  if (network === undefined) {
+    return false;
+  }
+  return XRAY_ONLY_NETWORKS.indexOf(network.trim().toLowerCase()) >= 0;
+}
+
 // 为跑 protocol 需要临时切换到的内核；currentCore 已能支持则返回 null。
-// 目前只有 anytls / tuic / hysteria2 是 sing-box 独有：Xray 内核下需切 sing-box；
-// sing-box 内核覆盖全部协议，无需反向切换。
 export function requiredCoreForProtocol(currentCore: CoreType | string | undefined, protocol: string | undefined): CoreType | null {
   if (!isSingboxCore(currentCore) && isSingboxOnlyProtocol(protocol)) {
     return CORE_TYPE_SINGBOX;
   }
   return null;
+}
+
+interface CoreProbeStream {
+  network?: string;
+}
+
+interface CoreProbeItem {
+  protocol?: string;
+  type?: string;
+  streamSettings?: CoreProbeStream;
+}
+
+interface CoreProbeDoc {
+  protocol?: string;
+  streamSettings?: CoreProbeStream;
+  outbounds?: Array<CoreProbeItem>;
+  route?: Object;
+  endpoints?: Array<Object>;
+  routing?: Object;
+}
+
+function isSingboxFullDoc(doc: CoreProbeDoc): boolean {
+  if (doc.route !== undefined || (Array.isArray(doc.endpoints) && doc.endpoints.length > 0)) {
+    return true;
+  }
+  if (Array.isArray(doc.outbounds) && doc.outbounds.length > 0) {
+    const first = doc.outbounds[0];
+    if (first !== undefined && typeof first.type === 'string' && first.type.length > 0 &&
+      (first.protocol === undefined || first.protocol.length === 0)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function collectProbeItems(doc: CoreProbeDoc, configType?: string): Array<CoreProbeItem> {
+  if (configType === 'proxy-chain' || configType === 'policy-group') {
+    return Array.isArray(doc.outbounds) ? doc.outbounds : [];
+  }
+  if (typeof doc.protocol === 'string' && doc.protocol.length > 0) {
+    return [{ protocol: doc.protocol, streamSettings: doc.streamSettings }];
+  }
+  if (Array.isArray(doc.outbounds)) {
+    return doc.outbounds;
+  }
+  return [];
+}
+
+// 判断给定配置是否必须由 sing-box 内核运行（用于连接分流与测速分流保持同一口径）。
+export function configRequiresSingbox(configJson: string, configType?: string): boolean {
+  let doc: CoreProbeDoc;
+  try {
+    doc = JSON.parse(configJson) as CoreProbeDoc;
+  } catch (_error) {
+    return false;
+  }
+  if (doc === undefined || doc === null) {
+    return false;
+  }
+  if (configType === 'full') {
+    return isSingboxFullDoc(doc);
+  }
+  const items = collectProbeItems(doc, configType);
+  for (let index = 0; index < items.length; index++) {
+    if (isSingboxOnlyProtocol(items[index].protocol)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// 双向自动内核判定（无感切换，不改用户全局偏好）：
+// 1. 原生 full 配置按 JSON schema 自动归属 sing-box 或 Xray；
+// 2. 含 anytls / tuic / hysteria2 等 sing-box 独有协议 → 自动切 sing-box；
+// 3. 含 mKCP / XHTTP / QUIC 等仅 Xray 支持的传输层 → 自动切 Xray；
+// 4. 其余双核通用协议 → 遵循用户的全局内核偏好。
+export function resolveEffectiveCoreType(
+  preferredCore: CoreType | string | undefined,
+  configJson: string,
+  configType?: string
+): CoreType {
+  const preferred = normalizeCoreType(preferredCore as string | undefined);
+  let doc: CoreProbeDoc;
+  try {
+    doc = JSON.parse(configJson) as CoreProbeDoc;
+  } catch (_error) {
+    return preferred;
+  }
+  if (doc === undefined || doc === null) {
+    return preferred;
+  }
+  if (configType === 'full') {
+    return isSingboxFullDoc(doc) ? CORE_TYPE_SINGBOX : CORE_TYPE_XRAY;
+  }
+  const items = collectProbeItems(doc, configType);
+  let needsSingbox = false;
+  let needsXray = false;
+  for (let index = 0; index < items.length; index++) {
+    const item = items[index];
+    if (isSingboxOnlyProtocol(item.protocol)) {
+      needsSingbox = true;
+    }
+    if (isXrayOnlyNetwork(item.streamSettings?.network)) {
+      needsXray = true;
+    }
+  }
+  if (needsSingbox && !needsXray) {
+    return CORE_TYPE_SINGBOX;
+  }
+  if (needsXray && !needsSingbox) {
+    return CORE_TYPE_XRAY;
+  }
+  return preferred;
 }
 
 export class CoreSelectionStore {

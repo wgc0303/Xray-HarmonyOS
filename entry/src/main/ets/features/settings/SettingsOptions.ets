@@ -147,7 +147,7 @@ export const SETTING_INPUTS: SettingInputSpec[] = [
   { key: 'remoteDns', hintKey: '', unit: '', range: '', defaultValue: 'https://1.1.1.1/dns-query' },
   { key: 'domesticDns', hintKey: '', unit: '', range: '', defaultValue: '223.5.5.5' },
   { key: 'vpnDns', hintKey: '', unit: '', range: '', defaultValue: '1.1.1.1' },
-  { key: 'delayTestUrl', hintKey: '', unit: '', range: '', defaultValue: DEFAULT_DELAY_TEST_URL },
+  { key: 'delayTestUrl', hintKey: 'settings.delayTestUrl.hint', unit: '', range: '', defaultValue: DEFAULT_DELAY_TEST_URL },
   { key: 'ipApiUrl', hintKey: '', unit: '', range: '', defaultValue: DEFAULT_IP_API_URL }
 ];
 

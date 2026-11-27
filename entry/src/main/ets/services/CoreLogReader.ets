@@ -2,22 +2,24 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 import { LogEntry, normalizeLogLevel } from '../features/logs/LogModel';
 import { XRAY_CORE_LOG_FILE } from '../core/XrayConfig';
 import { SINGBOX_CORE_LOG_FILE } from '../core/SingboxConfig';
+import { CORE_TYPE_XRAY, CoreType, isSingboxCore } from '../core/CoreSelection';
 
 const MAX_READ_BYTES: number = 128 * 1024;
 const DEFAULT_LIMIT: number = 200;
 
 // Xray 核心日志行格式：`2024/01/15 10:30:45 [Warning] app/dns: message`（时间可带小数秒）。
-const LINE_RE: RegExp = /^(\d{4})\/(\d{2})\/(\d{2}) (\d{2}):(\d{2}):(\d{2})(?:\.\d+)? \[([A-Za-z]+)\] (.*)$/;
+const XRAY_LINE_RE: RegExp = /^(\d{4})\/(\d{2})\/(\d{2}) (\d{2}):(\d{2}):(\d{2})(?:\.\d+)? \[([A-Za-z]+)\] (.*)$/;
+// sing-box 核心日志行格式：`+0800 2026-11-26 17:30:45 INFO [123 0ms] message` 或 `2026-11-26 17:30:45 WARN message`。
+const SINGBOX_LINE_RE: RegExp = /^(?:[+-]\d{4}\s+)?(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?\s+([A-Za-z]+)\s+(.*)$/;
+// 无时间戳的 sing-box 日志：`INFO message` / `WARN message` / `ERROR message`。
+const SINGBOX_SHORT_RE: RegExp = /^(TRACE|DEBUG|INFO|WARN|WARNING|ERROR|FATAL|PANIC)\s+(.*)$/i;
 
 /**
- * 核心运行日志读取器。
+ * 核心运行日志读取器（同时支持 Xray 与 sing-box）。
  *
- * 核心（Xray）把分级日志写到 filesDir/xray-core.log（见 injectXrayLogFile）。
- * 这里读取尾部并解析成 LogEntry，让 Logcat 页的分级过滤真正有数据。
- * 全程纯文件读取，不触碰 native .so。
+ * 核心把分级日志写到 filesDir/xray-core.log 或 filesDir/singbox-core.log。
+ * 这里读取尾部并解析成 LogEntry，让 Logcat 页的分级过滤在两个内核下都有真实数据。
  */
-
-// 纯解析：把核心日志文本切成结构化条目。无法解析时间/等级的续行（多行堆栈）并入上一条。
 export function parseCoreLog(raw: string, limit: number = DEFAULT_LIMIT): Array<LogEntry> {
   const lines = raw.split('\n');
   const entries = new Array<LogEntry>();
@@ -26,8 +28,8 @@ export function parseCoreLog(raw: string, limit: number = DEFAULT_LIMIT): Array<
     if (line.trim().length === 0) {
       continue;
     }
-    const match = line.match(LINE_RE);
-    if (match === null) {
+    const parsed = parseSingleCoreLogLine(line);
+    if (parsed === null) {
       // 续行：附加到最近一条核心日志，保持多行错误完整
       if (entries.length > 0) {
         const last = entries[entries.length - 1];
@@ -36,22 +38,7 @@ export function parseCoreLog(raw: string, limit: number = DEFAULT_LIMIT): Array<
       }
       continue;
     }
-    const year = parseInt(match[1], 10);
-    const month = parseInt(match[2], 10);
-    const day = parseInt(match[3], 10);
-    const hour = parseInt(match[4], 10);
-    const minute = parseInt(match[5], 10);
-    const second = parseInt(match[6], 10);
-    const at = new Date(year, month - 1, day, hour, minute, second).getTime();
-    const time = `${match[4]}:${match[5]}:${match[6]}`;
-    entries.push({
-      at: at,
-      time: time,
-      level: normalizeLogLevel(match[7]),
-      source: 'core',
-      message: match[8],
-      raw: line
-    });
+    entries.push(parsed);
   }
   if (entries.length > limit) {
     return entries.slice(entries.length - limit);
@@ -59,9 +46,72 @@ export function parseCoreLog(raw: string, limit: number = DEFAULT_LIMIT): Array<
   return entries;
 }
 
-// 读取核心日志文件尾部并解析。文件被核心持续 append，只取尾部 MAX_READ_BYTES 防爆。
-export function readCoreLogEntries(filesDir: string, limit: number = DEFAULT_LIMIT): Array<LogEntry> {
-  const path = `${filesDir}/${XRAY_CORE_LOG_FILE}`;
+function parseSingleCoreLogLine(line: string): LogEntry | null {
+  const xrayMatch = line.match(XRAY_LINE_RE);
+  if (xrayMatch !== null) {
+    const at = buildTimestamp(xrayMatch[1], xrayMatch[2], xrayMatch[3], xrayMatch[4], xrayMatch[5], xrayMatch[6]);
+    return {
+      at,
+      time: `${xrayMatch[4]}:${xrayMatch[5]}:${xrayMatch[6]}`,
+      level: normalizeLogLevel(xrayMatch[7]),
+      source: 'core',
+      message: xrayMatch[8],
+      raw: line
+    };
+  }
+
+  const sbMatch = line.match(SINGBOX_LINE_RE);
+  if (sbMatch !== null) {
+    const at = buildTimestamp(sbMatch[1], sbMatch[2], sbMatch[3], sbMatch[4], sbMatch[5], sbMatch[6]);
+    return {
+      at,
+      time: `${sbMatch[4]}:${sbMatch[5]}:${sbMatch[6]}`,
+      level: normalizeLogLevel(sbMatch[7]),
+      source: 'core',
+      message: sbMatch[8],
+      raw: line
+    };
+  }
+
+  const shortMatch = line.match(SINGBOX_SHORT_RE);
+  if (shortMatch !== null) {
+    const now = Date.now();
+    const d = new Date(now);
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    const ss = String(d.getSeconds()).padStart(2, '0');
+    return {
+      at: now,
+      time: `${hh}:${mm}:${ss}`,
+      level: normalizeLogLevel(shortMatch[1]),
+      source: 'core',
+      message: shortMatch[2],
+      raw: line
+    };
+  }
+
+  return null;
+}
+
+function buildTimestamp(y: string, mo: string, d: string, h: string, mi: string, s: string): number {
+  return new Date(
+    parseInt(y, 10),
+    parseInt(mo, 10) - 1,
+    parseInt(d, 10),
+    parseInt(h, 10),
+    parseInt(mi, 10),
+    parseInt(s, 10)
+  ).getTime();
+}
+
+// 读取核心日志文件尾部并解析。按 coreType 自动选择 xray-core.log 或 singbox-core.log。
+export function readCoreLogEntries(
+  filesDir: string,
+  limit: number = DEFAULT_LIMIT,
+  coreType: CoreType = CORE_TYPE_XRAY
+): Array<LogEntry> {
+  const fileName = isSingboxCore(coreType) ? SINGBOX_CORE_LOG_FILE : XRAY_CORE_LOG_FILE;
+  const path = `${filesDir}/${fileName}`;
   try {
     if (!fs.accessSync(path)) {
       return [];
@@ -73,7 +123,6 @@ export function readCoreLogEntries(filesDir: string, limit: number = DEFAULT_LIM
     const start = stat.size > MAX_READ_BYTES ? stat.size - MAX_READ_BYTES : 0;
     const length = stat.size - start;
     const raw = fs.readTextSync(path, { offset: start, length: length });
-    // 从中间截断读取时，丢弃首个可能不完整的行
     const text = start > 0 ? raw.slice(raw.indexOf('\n') + 1) : raw;
     return parseCoreLog(text, limit);
   } catch (error) {
@@ -81,15 +130,10 @@ export function readCoreLogEntries(filesDir: string, limit: number = DEFAULT_LIM
   }
 }
 
-// 清空核心日志文件（用户主动清空时）。运行中核心以 O_APPEND 持有 fd，截断不会崩溃。
-// 先 unlink 再由 ArkTS 主进程重建：核心（Go）自建的文件是 0600（umask 0077），hdc/外部读不了；
-// 主进程 fs.openSync 建的是 0660（组可读），核心随后以 O_APPEND 打开保留该权限，
-// 便于 `hdc file recv` 拉取核心分级日志做诊断。
 export function clearCoreLog(filesDir: string): void {
   prepareGroupReadableLog(`${filesDir}/${XRAY_CORE_LOG_FILE}`);
 }
 
-// sing-box 同理：主进程先建 0660 的 singbox-core.log，核心随后 O_APPEND 打开保留组可读权限。
 export function clearSingboxLog(filesDir: string): void {
   prepareGroupReadableLog(`${filesDir}/${SINGBOX_CORE_LOG_FILE}`);
 }
@@ -106,6 +150,6 @@ function prepareGroupReadableLog(path: string): void {
     const file = fs.openSync(path, fs.OpenMode.WRITE_ONLY | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
     fs.closeSync(file);
   } catch (error) {
-    // 创建失败忽略，核心仍会自建（回落到 0600）
+    // 创建失败忽略，核心仍会自建
   }
 }

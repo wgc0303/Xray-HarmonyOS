@@ -16,6 +16,7 @@ import {
 import { SETTINGS_CONTROLLER } from '../features/settings/SettingsController';
 import {
   getNativeStats,
+  queryNativeSingboxTraffic,
   queryNativeTraffic,
   startNativeHevTun,
   startNativeSingbox,
@@ -29,6 +30,7 @@ import { METRICS_SERVER_URL, VPN_DATA_SOCKS_HOST, VPN_DATA_SOCKS_PORT } from '..
 import { buildHevTunConfigYaml } from '../core/HevTunConfig';
 import { isSingboxCore } from '../core/CoreSelection';
 import { DiagnosticLog } from '../services/DiagnosticLog';
+import { VpnLaunchStore } from './VpnLaunchStore';
 
 const LOG_DOMAIN: number = 0x0001;
 const LOG_TAG: string = 'HeyVpnAbility';
@@ -41,6 +43,8 @@ export default class HeyVpnAbility extends VpnExtensionAbility {
   private tunFd: number = -1;
   private statsTimerId: number = -1;
   private sessionId: string = '';
+  private activeCoreIsSingbox: boolean = false;
+  private starting: boolean = false;
   private cleaningUp: boolean = false;
   // 网络场景自动化（后台断开）：VPN 扩展进程内轮询网络，切到可信网络即拆隧道。
   private netScenePollTimerId: number = -1;
@@ -64,6 +68,14 @@ export default class HeyVpnAbility extends VpnExtensionAbility {
       this.requestCleanup('VPN stop command received.', `startId=${startId}`);
       return;
     }
+    if (!this.starting && !this.cleaningUp && this.vpnConnection === null && this.tunFd < 0) {
+      this.sessionId = Date.now().toString();
+      this.emitInfo('VPN start requested via onRequest.', `startId=${startId}, session=${this.sessionId}`);
+      this.startVpn(want).catch((error: Object) => {
+        this.emitError('VPN start task failed.', this.errorMessage(error));
+      });
+      return;
+    }
     this.emitInfo('VPN request ignored.', `startId=${startId}, session=${this.sessionId}`);
   }
 
@@ -75,11 +87,26 @@ export default class HeyVpnAbility extends VpnExtensionAbility {
   }
 
   private async startVpn(want: Want): Promise<void> {
-    const configJson = this.getStringParameter(want, 'xrayConfigJson', '');
-    const useSingbox = isSingboxCore(this.getStringParameter(want, 'coreType', 'xray'));
+    this.starting = true;
+    let configJson = this.getStringParameter(want, 'xrayConfigJson', '');
+    let coreType = this.getStringParameter(want, 'coreType', '');
+    let fromSandboxFallback = false;
+    if (configJson.length === 0) {
+      const cached = VpnLaunchStore.read(this.context.filesDir);
+      if (cached !== null && cached.configJson.length > 0) {
+        configJson = cached.configJson;
+        if (coreType.length === 0) {
+          coreType = cached.coreType;
+        }
+        fromSandboxFallback = true;
+      }
+    }
+    const useSingbox = isSingboxCore(coreType.length > 0 ? coreType : 'xray');
+    this.activeCoreIsSingbox = useSingbox;
 
     try {
-      this.emitInfo('VPN start requested.', `core=${useSingbox ? 'singbox' : 'xray'}, configBytes=${configJson.length}`);
+      this.emitInfo('VPN start requested.',
+        `core=${useSingbox ? 'singbox' : 'xray'}, configBytes=${configJson.length}, fallback=${fromSandboxFallback}`);
       // 不再做 testNativeXrayConfig 预检：重编后的 libXray 的 CGoTestXray 冷 cgo 入口
       // 会在 VPN 扩展进程里 SIGSEGV（真机 ALN-AL80 / HarmonyOS 6.1 复现，崩在本行附近，
       // Go-on-musl 的 TLS/栈问题），导致扩展进程当场死亡、无法回写启动状态。预检本就是
@@ -146,6 +173,8 @@ export default class HeyVpnAbility extends VpnExtensionAbility {
     } catch (error) {
       this.emitError('VPN start failed.', this.errorMessage(error));
       await this.cleanup();
+    } finally {
+      this.starting = false;
     }
   }
 
@@ -279,11 +308,12 @@ export default class HeyVpnAbility extends VpnExtensionAbility {
 
   private recordStats(): void {
     const stats: RuntimeStats = getNativeStats();
-    // Prefer real per-tag counters from the Xray metrics endpoint; fall back to
-    // the native bridge's own values when the metrics query is unavailable.
+    // 优先取当前运行内核的细粒度（per-outbound）真实流量；若查询失败再回退到 TUN 引擎计数。
     let uploadBytes = stats.uploadBytes;
     let downloadBytes = stats.downloadBytes;
-    const traffic = queryNativeTraffic(METRICS_SERVER_URL);
+    const traffic = this.activeCoreIsSingbox
+      ? queryNativeSingboxTraffic()
+      : queryNativeTraffic(METRICS_SERVER_URL);
     if (traffic.ok) {
       uploadBytes = traffic.uploadBytes;
       downloadBytes = traffic.downloadBytes;

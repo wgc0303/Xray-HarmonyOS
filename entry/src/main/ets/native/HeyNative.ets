@@ -12,10 +12,16 @@ export interface NativePingResult {
   message: string;
 }
 
+export interface NativeTrafficTagStats {
+  uplink: number;
+  downlink: number;
+}
+
 export interface NativeTrafficStats {
   ok: boolean;
   uploadBytes: number;
   downloadBytes: number;
+  byOutbound?: Record<string, NativeTrafficTagStats>;
   message: string;
 }
 
@@ -49,13 +55,15 @@ export interface NativeTextResult {
 interface CallResponseString {
   success: boolean;
   data: string;
-  err: string;
+  err?: string;
+  error?: string;
 }
 
 interface CallResponseAny {
   success: boolean;
   data?: Object | string | number;
   err?: string;
+  error?: string;
 }
 
 // Shape of the Xray metrics expvar body (/debug/vars). Only the stats branch is
@@ -96,13 +104,15 @@ interface NativeBridge {
   getFreePorts(count: number): NativeResult;
   convertShareLinksToXrayJson(text: string): NativeResult;
   convertXrayJsonToShareLinks(configJson: string): NativeResult;
-  // sing-box second core (optional). singboxProbe is UI-thread safe; the rest must
-  // be called from the VPN native thread.
+  // sing-box second core.
   singboxProbe(): NativeResult;
   singboxVersion(): NativeResult;
   singboxSetTunFd(tunFd: number): NativeResult;
   singboxStart(configJson: string, workDir: string): NativeResult;
   singboxStop(): NativeResult;
+  singboxQueryStats(): NativeResult;
+  singboxCheckConfig(configJson: string): NativeResult;
+  singboxPing(configJson: string, url: string, timeoutSeconds: number): NativePingResult;
 }
 
 const bridge = heyNative as NativeBridge;
@@ -144,6 +154,10 @@ export function stopNativeTun2Socks(): NativeResult {
 
 export function pingNativeOutbound(configJson: string, datDir: string, url: string, timeoutSeconds: number, proxy: string): NativePingResult {
   return bridge.pingOutbound(configJson, datDir, url, timeoutSeconds, proxy);
+}
+
+export function pingNativeSingbox(configJson: string, url: string, timeoutSeconds: number): NativePingResult {
+  return bridge.singboxPing(configJson, url, timeoutSeconds);
 }
 
 // Pre-connect config validation via the core. Returns a clean error message
@@ -194,6 +208,24 @@ export function startNativeSingbox(configJson: string, workDir: string): NativeR
 
 export function stopNativeSingbox(): NativeResult {
   return bridge.singboxStop();
+}
+
+// 查询运行中 sing-box 的细粒度（per-outbound）流量统计。
+export function queryNativeSingboxTraffic(): NativeTrafficStats {
+  const result = bridge.singboxQueryStats();
+  if (!result.ok) {
+    return { ok: false, uploadBytes: 0, downloadBytes: 0, message: extractCallError(result.message) };
+  }
+  return parseTrafficResponse(result.message);
+}
+
+// 预检 sing-box JSON 配置（不启动监听）。符号缺失时优雅降级返回 ok=true。
+export function checkNativeSingboxConfig(configJson: string): NativeResult {
+  const result = bridge.singboxCheckConfig(configJson);
+  if (result.ok) {
+    return { ok: true, message: 'Native sing-box config preflight passed.' };
+  }
+  return { ok: false, message: extractCallError(result.message) };
 }
 
 // Reads the geosite/geoip .dat file names referenced by an Xray config JSON.
@@ -282,7 +314,7 @@ export function queryNativeTraffic(server: string): NativeTrafficStats {
   return parseTrafficResponse(result.message);
 }
 
-function parseTrafficResponse(callResponseJson: string): NativeTrafficStats {
+export function parseTrafficResponse(callResponseJson: string): NativeTrafficStats {
   try {
     const envelope = JSON.parse(callResponseJson) as CallResponseString;
     if (envelope.data === undefined || envelope.data.length === 0) {
@@ -291,29 +323,27 @@ function parseTrafficResponse(callResponseJson: string): NativeTrafficStats {
     const expvar = JSON.parse(envelope.data) as ExpvarRoot;
     const outbound = expvar.stats?.outbound;
     if (outbound === undefined) {
-      return { ok: true, uploadBytes: 0, downloadBytes: 0, message: '' };
+      return { ok: true, uploadBytes: 0, downloadBytes: 0, byOutbound: {}, message: '' };
     }
 
     let uploadBytes = 0;
     let downloadBytes = 0;
+    const byOutbound: Record<string, NativeTrafficTagStats> = {};
     const tags = Object.keys(outbound);
     for (let index = 0; index < tags.length; index++) {
       const tag = tags[index];
-      // 'block' is a blackhole sink; its bytes are not real traffic.
-      if (tag === 'block') {
+      const counters = outbound[tag];
+      const up = typeof counters['uplink'] === 'number' ? counters['uplink'] : 0;
+      const down = typeof counters['downlink'] === 'number' ? counters['downlink'] : 0;
+      byOutbound[tag] = { uplink: up, downlink: down };
+      // 'block' / 'dns-out' are sink/internal tags; do not count them as user traffic.
+      if (tag === 'block' || tag === 'dns-out') {
         continue;
       }
-      const counters = outbound[tag];
-      const up = counters['uplink'];
-      const down = counters['downlink'];
-      if (typeof up === 'number') {
-        uploadBytes += up;
-      }
-      if (typeof down === 'number') {
-        downloadBytes += down;
-      }
+      uploadBytes += up;
+      downloadBytes += down;
     }
-    return { ok: true, uploadBytes, downloadBytes, message: '' };
+    return { ok: true, uploadBytes, downloadBytes, byOutbound, message: '' };
   } catch (error) {
     return { ok: false, uploadBytes: 0, downloadBytes: 0, message: `Stats parse failed: ${JSON.stringify(error)}` };
   }
@@ -383,6 +413,9 @@ function extractCallError(message: string): string {
     if (envelope.err !== undefined && envelope.err.length > 0) {
       return envelope.err;
     }
+    if (envelope.error !== undefined && envelope.error.length > 0) {
+      return envelope.error;
+    }
   } catch (error) {
     // Not a CallResponse envelope (structural error or skipped message).
   }
@@ -391,9 +424,16 @@ function extractCallError(message: string): string {
 
 function extractCallData(message: string): string {
   try {
-    const envelope = JSON.parse(message) as CallResponseString;
-    if (envelope.data !== undefined && envelope.data.length > 0) {
-      return envelope.data;
+    const envelope = JSON.parse(message) as CallResponseAny;
+    const data = envelope.data;
+    if (typeof data === 'string' && data.length > 0) {
+      return data;
+    }
+    if (typeof data === 'object' && data !== null) {
+      const rec = data as Record<string, Object | string>;
+      if (typeof rec['version'] === 'string' && (rec['version'] as string).length > 0) {
+        return rec['version'] as string;
+      }
     }
   } catch (error) {
     // Not a CallResponse envelope; fall back to the raw message.
@@ -412,6 +452,12 @@ function extractCallDataAsText(message: string): string {
   }
   if (typeof data === 'number') {
     return data.toString();
+  }
+  if (typeof data === 'object' && data !== null) {
+    const rec = data as Record<string, Object | string>;
+    if (typeof rec['links'] === 'string') {
+      return rec['links'] as string;
+    }
   }
   return JSON.stringify(data, null, 2);
 }

@@ -1,5 +1,5 @@
-import { ProxyProfile, XrayConfigType, resolveDelayTestUrl } from '../core/Profile';
-import { DelayTester, DelayTestResult } from './DelayTester';
+import { DEFAULT_DELAY_TEST_URL, ProxyProfile, XrayConfigType, resolveDelayTestUrls } from '../core/Profile';
+import { DELAY_STATUS_UDP_ONLY, DelayTester, DelayTestResult } from './DelayTester';
 
 export interface RuntimeDelayResult extends DelayTestResult {
   url: string;
@@ -12,10 +12,10 @@ export function canMeasureRuntimeDelayProfile(profile: ProxyProfile): boolean {
   return configType === 'outbound' || configType === 'full' || configType === 'proxy-chain' || configType === 'policy-group';
 }
 
-// 只使用用户填写的探测地址，不追加任何内置地址。
-// 未填写时返回单个空串，DelayTester 收到空 url 会退化为到服务器的 TCP 握手时延。
+// 支持逗号、分号或换行分隔多个测速地址并按顺序自动回退；未填时回退至默认预置地址列表。
 export function resolveRuntimeDelayTestUrls(delayTestUrl: string | undefined): Array<string> {
-  return [resolveDelayTestUrl(delayTestUrl)];
+  const urls = resolveDelayTestUrls(delayTestUrl, DEFAULT_DELAY_TEST_URL);
+  return urls.length > 0 ? urls : [''];
 }
 
 export async function measureRuntimeProfileDelay(
@@ -35,7 +35,8 @@ export async function measureRuntimeOutboundDelay(
   datDir: string,
   delayTestUrl: string,
   timeoutMs: number = 8000,
-  configType?: XrayConfigType
+  configType?: XrayConfigType,
+  socksPort?: number
 ): Promise<RuntimeDelayResult> {
   const urls = resolveRuntimeDelayTestUrls(delayTestUrl);
   let lastResult: DelayTestResult = {
@@ -43,9 +44,13 @@ export async function measureRuntimeOutboundDelay(
     delayMs: -1,
     status: 'not-tested'
   };
+  let attemptedCount = 0;
   for (let index = 0; index < urls.length; index++) {
     const url = urls[index];
-    lastResult = await DelayTester.measureNodeOutbound(outboundJson, datDir, url, timeoutMs, configType);
+    attemptedCount = index + 1;
+    lastResult = socksPort !== undefined
+      ? await DelayTester.measureNodeOutbound(outboundJson, datDir, url, timeoutMs, configType, socksPort)
+      : await DelayTester.measureNodeOutbound(outboundJson, datDir, url, timeoutMs, configType);
     if (lastResult.ok) {
       return {
         ok: true,
@@ -53,13 +58,17 @@ export async function measureRuntimeOutboundDelay(
         status: lastResult.status,
         url,
         fallbackUsed: index > 0,
-        attemptedUrls: urls.slice(0, index + 1)
+        attemptedUrls: urls.slice(0, attemptedCount)
       };
     }
+    if (lastResult.status === DELAY_STATUS_UDP_ONLY || lastResult.status === 'invalid-config') {
+      break;
+    }
   }
-  const fallbackUsed = urls.length > 1;
-  const lastUrl = urls.length > 0 ? urls[urls.length - 1] : '';
-  return failedRuntimeDelay(lastResult.status, urls, lastUrl, fallbackUsed);
+  const attemptedUrls = urls.slice(0, attemptedCount);
+  const fallbackUsed = attemptedUrls.length > 1;
+  const lastUrl = attemptedUrls.length > 0 ? attemptedUrls[attemptedUrls.length - 1] : '';
+  return failedRuntimeDelay(lastResult.status, attemptedUrls, lastUrl, fallbackUsed);
 }
 
 function failedRuntimeDelay(status: string, attemptedUrls: Array<string>, url: string, fallbackUsed: boolean): RuntimeDelayResult {

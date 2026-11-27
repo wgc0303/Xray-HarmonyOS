@@ -34,7 +34,7 @@ const SETTINGS_KEY: string = 'app_settings';
 export const DEFAULT_APP_SETTINGS: AppSettings = {
   language: DEFAULT_LANGUAGE,
   uiModeNight: '0',
-  speedEnabled: false,
+  speedEnabled: true,
   confirmRemove: false,
   startScanImmediate: false,
   startOnBoot: false,
@@ -182,7 +182,7 @@ export class SettingsStore {
       remoteDns: SettingsStore.stringValue(raw.remoteDns, base.remoteDns),
       domesticDns: SettingsStore.stringValue(raw.domesticDns, base.domesticDns),
       dnsHosts: SettingsStore.stringValue(raw.dnsHosts, base.dnsHosts),
-      delayTestUrl: SettingsStore.stringValue(raw.delayTestUrl, base.delayTestUrl),
+      delayTestUrl: SettingsStore.nonEmptyStringValue(raw.delayTestUrl, base.delayTestUrl),
       ipApiUrl: SettingsStore.stringValue(raw.ipApiUrl, base.ipApiUrl),
       realPingConcurrency: normalizeRealPingConcurrency(raw.realPingConcurrency, base.realPingConcurrency),
       homeDelayTestInterval: normalizeHomeDelayTestInterval(raw.homeDelayTestInterval, base.homeDelayTestInterval),
@@ -210,6 +210,16 @@ export class SettingsStore {
 
   private static stringValue(value: string | undefined, fallback: string): string {
     return value === undefined ? fallback : value;
+  }
+
+  private static nonEmptyStringValue(value: string | undefined, fallback: string): string {
+    if (value === undefined || value.trim().length === 0) {
+      return fallback;
+    }
+    if (value.trim() === 'https://www.gstatic.com/generate_204,https://cp.cloudflare.com/generate_204,https://www.apple.com/library/test/success.html') {
+      return fallback;
+    }
+    return value;
   }
 
   private static numberValue(value: number | undefined, fallback: number): number {

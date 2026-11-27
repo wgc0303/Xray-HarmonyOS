@@ -3,8 +3,9 @@ import { APP_HTTP_USER_AGENT } from '../core/HttpDefaults';
 import { taskpool } from '@kit.ArkTS';
 import { XrayConfigType } from '../core/Profile';
 import { DEFAULT_SOCKS_HOST, DELAY_TEST_SOCKS_PORT, buildDelayTestConfig } from '../core/XrayConfig';
-import { NativePingResult, pingNativeOutbound } from '../native/HeyNative';
-import { isSingboxOnlyProtocol } from '../core/CoreSelection';
+import { buildSingboxDelayTestConfig } from '../core/SingboxConfig';
+import { NativePingResult, pingNativeOutbound, pingNativeSingbox } from '../native/HeyNative';
+import { configRequiresSingbox } from '../core/CoreSelection';
 
 export interface DelayTestResult {
   ok: boolean;
@@ -28,9 +29,14 @@ interface DelayProbeSettings {
   vnext?: Array<DelayProbeServer>;
 }
 
+interface DelayProbeStreamSettings {
+  network?: string;
+}
+
 interface DelayProbeOutbound {
   protocol?: string;
   settings?: DelayProbeSettings;
+  streamSettings?: DelayProbeStreamSettings;
 }
 
 interface DelayTcpTarget {
@@ -59,6 +65,18 @@ function runNativeDelayTest(outboundJson: string, datDir: string, url: string, t
   }
   const proxy = `socks5://${DEFAULT_SOCKS_HOST}:${socksPort}`;
   return pingNativeOutbound(configJson, datDir, url, timeoutSeconds, proxy);
+}
+
+// 在 TaskPool worker 线程上执行 sing-box 隔离实例测速（用于 Hysteria2 / TUIC / AnyTLS 等）。
+// 不开本地 inbound 端口，支持并发且不干扰运行中隧道。
+@Concurrent
+function runNativeSingboxDelayTest(outboundJson: string, url: string, timeoutSeconds: number, configType: string): NativePingResult {
+  const effectiveType: XrayConfigType | undefined = configType.length > 0 ? (configType as XrayConfigType) : undefined;
+  const built = buildSingboxDelayTestConfig(outboundJson, effectiveType);
+  if (!built.ok || built.configJson.length === 0) {
+    return { ok: false, delayMs: -1, message: 'invalid-config' };
+  }
+  return pingNativeSingbox(built.configJson, url, timeoutSeconds);
 }
 
 export class DelayTester {
@@ -101,32 +119,6 @@ export class DelayTester {
     }
   }
 
-  // socksPort：本次测速用的本地 socks 端口。并发测速时由调用方给每个并发槽分配一个
-  // 固定且互不相同的端口（见 Index 的流式测速池），避免并发 ping 撞端口/撞配置文件。
-  // 单点测速不传则用默认端口。
-  private static singboxOnlyTcpTarget(outboundJson: string): DelayTcpTarget | null {
-    let parsed: DelayProbeOutbound;
-    try {
-      parsed = JSON.parse(outboundJson) as DelayProbeOutbound;
-    } catch (error) {
-      return null;
-    }
-    if (!isSingboxOnlyProtocol(parsed.protocol)) {
-      return null;
-    }
-    const settings = parsed.settings;
-    if (settings === undefined || settings.servers === undefined || settings.servers.length === 0) {
-      return null;
-    }
-    const first = settings.servers[0];
-    const address = first.address ?? '';
-    const port = first.port ?? 0;
-    if (address.length === 0 || port <= 0) {
-      return null;
-    }
-    return { address, port };
-  }
-
   // 未配置探测地址时用的通用目标提取：取 outbound 的第一台服务器（vnext 或 servers）。
   private static outboundTcpTarget(outboundJson: string): DelayTcpTarget | null {
     let parsed: DelayProbeOutbound;
@@ -152,16 +144,29 @@ export class DelayTester {
     return { address, port };
   }
 
-  static async measureNodeOutbound(outboundJson: string, datDir: string, url: string, timeoutMs: number = 8000, configType?: XrayConfigType, socksPort: number = DELAY_TEST_SOCKS_PORT): Promise<DelayTestResult> {
-    // Hysteria2 / TUIC / AnyTLS 由 sing-box 建链，其中 Hysteria2、TUIC 的服务端口
-    // 通常只接受 QUIC/UDP。不能把它们拿去做 TCP connect：那只能证明 UDP 端口没有
-    // TCP 监听，不能说明节点不可用。sing-box 目前也没有为单节点测速暴露临时实例 API，
-    // 因而统一返回中性状态，避免把可用节点标红为“测速失败”。
-    if (DelayTester.singboxOnlyTcpTarget(outboundJson) !== null) {
-      return { ok: false, delayMs: -1, status: DELAY_STATUS_UDP_ONLY };
+  // 纯 UDP 协议/传输（mKCP / QUIC / WireGuard / Hysteria2 / TUIC）：服务端通常仅监听 UDP，
+  // 未配置真连接探测地址时退化为 TCP 握手必然失败，不应把可用节点误标红为「测速失败」。
+  static isUdpOnlyOutbound(outboundJson: string): boolean {
+    let parsed: DelayProbeOutbound;
+    try {
+      parsed = JSON.parse(outboundJson) as DelayProbeOutbound;
+    } catch (_error) {
+      return false;
     }
-    // 用户未填探测地址时，测到服务器的 TCP 握手时延，不向任何第三方端点发请求。
+    const protocol = (parsed.protocol ?? '').trim().toLowerCase();
+    if (protocol === 'wireguard' || protocol === 'hysteria2' || protocol === 'tuic') {
+      return true;
+    }
+    const network = (parsed.streamSettings?.network ?? '').trim().toLowerCase();
+    return network === 'kcp' || network === 'mkcp' || network === 'quic';
+  }
+
+  static async measureNodeOutbound(outboundJson: string, datDir: string, url: string, timeoutMs: number = 8000, configType?: XrayConfigType, socksPort: number = DELAY_TEST_SOCKS_PORT): Promise<DelayTestResult> {
+    // 用户未填探测地址时，测到服务器的 TCP 握手时延；纯 UDP 节点无法 TCP 握手，返回中性状态。
     if (url.trim().length === 0) {
+      if (DelayTester.isUdpOnlyOutbound(outboundJson)) {
+        return { ok: false, delayMs: -1, status: DELAY_STATUS_UDP_ONLY };
+      }
       const target = DelayTester.outboundTcpTarget(outboundJson);
       if (target === null) {
         return { ok: false, delayMs: -1, status: 'no-test-url' };
@@ -169,12 +174,13 @@ export class DelayTester {
       return DelayTester.measureTcp(target.address, target.port, timeoutMs);
     }
     const timeoutSeconds = Math.max(1, Math.floor(timeoutMs / 1000));
+    const useSingboxPing = configRequiresSingbox(outboundJson, configType);
     let result: NativePingResult;
     try {
-      // native cgo（建临时 Xray + ping）放到 TaskPool worker 线程跑，避免阻塞 UI。
-      result = await taskpool.execute(
-        runNativeDelayTest, outboundJson, datDir, url, timeoutSeconds, configType ?? '', socksPort
-      ) as NativePingResult;
+      // native cgo（建临时核心实例 + ping）放到 TaskPool worker 线程跑，避免阻塞 UI。
+      result = useSingboxPing
+        ? await taskpool.execute(runNativeSingboxDelayTest, outboundJson, url, timeoutSeconds, configType ?? '') as NativePingResult
+        : await taskpool.execute(runNativeDelayTest, outboundJson, datDir, url, timeoutSeconds, configType ?? '', socksPort) as NativePingResult;
     } catch (error) {
       return {
         ok: false,

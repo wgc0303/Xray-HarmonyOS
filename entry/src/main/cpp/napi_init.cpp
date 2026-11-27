@@ -65,6 +65,9 @@ void* g_singboxHandle = nullptr;
 CGoStringFunc g_singboxStart = nullptr;
 CGoStopFunc g_singboxStop = nullptr;
 CGoSetTunFdFunc g_singboxSetTunFd = nullptr;
+CGoStopFunc g_singboxQueryStats = nullptr;
+CGoStringFunc g_singboxCheckConfig = nullptr;
+CGoStringFunc g_singboxPing = nullptr;
 
 // tun2socks 适配器（libheytun2socks.so）：把 Harmony VPN TUN fd 的流量转发到
 // Xray 的本地 SOCKS 入站（fd:// -> socks5://127.0.0.1:port）。与 libxray.so 分开
@@ -337,6 +340,42 @@ napi_value BuildCallResult(napi_env env, char* raw, const std::string& nullMessa
     return CreateResultQuiet(env, ok, decoded);
 }
 
+std::string ExtractJsonStringField(const std::string& json, const std::string& key)
+{
+    std::string pattern = "\"" + key + "\":\"";
+    size_t pos = json.find(pattern);
+    if (pos == std::string::npos) {
+        return "";
+    }
+    size_t i = pos + pattern.size();
+    std::string out;
+    while (i < json.size()) {
+        char ch = json[i];
+        if (ch == '\\' && i + 1 < json.size()) {
+            char next = json[i + 1];
+            if (next == '"' || next == '\\' || next == '/') {
+                out.push_back(next);
+            } else if (next == 'n') {
+                out.push_back('\n');
+            } else if (next == 'r') {
+                out.push_back('\r');
+            } else if (next == 't') {
+                out.push_back('\t');
+            } else {
+                out.push_back(next);
+            }
+            i += 2;
+            continue;
+        }
+        if (ch == '"') {
+            break;
+        }
+        out.push_back(ch);
+        i++;
+    }
+    return out;
+}
+
 bool ResponseOk(const std::string& base64Response, std::string& message)
 {
     std::string decoded = Base64Decode(base64Response);
@@ -349,14 +388,11 @@ bool ResponseOk(const std::string& base64Response, std::string& message)
         return true;
     }
 
-    size_t errorKey = decoded.find("\"error\":\"");
-    if (errorKey != std::string::npos) {
-        size_t start = errorKey + 9;
-        size_t end = decoded.find('"', start);
-        message = decoded.substr(start, end == std::string::npos ? std::string::npos : end - start);
-    } else {
-        message = decoded;
+    std::string errMsg = ExtractJsonStringField(decoded, "error");
+    if (errMsg.empty()) {
+        errMsg = ExtractJsonStringField(decoded, "err");
     }
+    message = errMsg.empty() ? decoded : errMsg;
     return false;
 }
 
@@ -375,7 +411,8 @@ bool g_xrayAssetEnvSet = false;
 void PrepareXrayAssetDir(const std::string& dir)
 {
     std::lock_guard<std::mutex> lock(g_xrayAssetEnvMutex);
-    if (g_xrayAssetEnvSet || g_xrayHandle != nullptr || dir.empty()) {
+    if (g_xrayAssetEnvSet || g_xrayHandle != nullptr || g_singboxHandle != nullptr ||
+        g_tun2socksHandle != nullptr || dir.empty()) {
         return;
     }
     setenv("XRAY_LOCATION_ASSET", dir.c_str(), 1);
@@ -486,7 +523,7 @@ bool LoadHevCore(std::string& message)
     return true;
 }
 
-// 经 libXray 单一分发入口调用一个方法。请求 {apiVersion,method,payload}，
+// 经 libXray 单一分发入口调用一个方法。请求 {apiVersion:3,method,payload}，
 // 返回体（原始 JSON，非 base64）写入 outResponse；失败时置 err 返回 false。
 // 返回串由 CGoFree 释放（新库自带的 allocator，勿用 std::free）。
 bool InvokeXray(const std::string& method, const std::string& payloadJson,
@@ -495,7 +532,7 @@ bool InvokeXray(const std::string& method, const std::string& payloadJson,
     if (!LoadXrayCore(err)) {
         return false;
     }
-    std::string request = "{\"apiVersion\":1,\"method\":\"" + method + "\",\"payload\":" +
+    std::string request = "{\"apiVersion\":3,\"method\":\"" + method + "\",\"payload\":" +
         (payloadJson.empty() ? std::string("{}") : payloadJson) + "}";
     std::vector<char> buffer(request.begin(), request.end());
     buffer.push_back('\0');
@@ -510,18 +547,13 @@ bool InvokeXray(const std::string& method, const std::string& payloadJson,
 }
 
 // 解析响应信封 {"success":bool,"data":...,"error":"..."}。成功返回 true；
-// 否则从 "error" 取消息（naive 定位，与本文件既有解析风格一致）。
+// 否则从 "error" 取消息（正确处理转义引号 \"）。
 bool InvokeSuccess(const std::string& response, std::string& err)
 {
     if (response.find("\"success\":true") != std::string::npos) {
         return true;
     }
-    size_t key = response.find("\"error\":\"");
-    if (key != std::string::npos) {
-        size_t start = key + 9;
-        size_t end = response.find('"', start);
-        err = response.substr(start, end == std::string::npos ? std::string::npos : end - start);
-    }
+    err = ExtractJsonStringField(response, "error");
     if (err.empty()) {
         err = "libXray call failed.";
     }
@@ -672,47 +704,61 @@ napi_value PingOutbound(napi_env env, napi_callback_info info)
     }
 
     std::string message;
-    // 新版 libXray 的 ping 不再从请求取 datDir，需在首次加载核心前设置资源目录。
+    // 新版 libXray 的 pingBatch 不再从请求取 datDir，需在首次加载核心前设置资源目录。
     PrepareXrayAssetDir(datDir);
 
-    // 并发测速时每个 ping 用独立的 socks 端口，按端口区分配置文件名，避免多个并发
-    // ping 同时写同一个文件互相覆盖（旧实现固定 PING_CONFIG_FILE 会造成串行/串读）。
-    std::string portDigits;
-    size_t colonPos = proxy.find_last_of(':');
-    if (colonPos != std::string::npos) {
-        for (size_t i = colonPos + 1; i < proxy.size(); ++i) {
-            char c = proxy[i];
-            if (c >= '0' && c <= '9') {
-                portDigits.push_back(c);
-            }
+    // 优先使用 warm=true（复用同一条代理/HTTP Keep-Alive 连接测第 2 次 HEAD 往返），
+    // 剔除 DNS、TCP、TLS/REALITY、gRPC/WS/mKCP 握手等建链开销，测纯 1-RTT 延迟（与 PC v2rayN
+    // 及 libsingbox 热连接测速口径一致）。若目标端点返回 Connection: close 导致 warm 不可用，
+    // 自动平滑回退一次 warm=false，确保自定义非 Keep-Alive 端点也能测通。
+    auto runBatch = [&](bool warm, int64_t& outDelay, std::string& outErr) -> bool {
+        std::ostringstream payload;
+        payload << "{\"configs\":[{\"xrayJson\":\"" << JsonEscape(config) << "\"}],"
+                << "\"timeout\":" << timeoutSeconds << ","
+                << "\"url\":\"" << JsonEscape(url) << "\","
+                << "\"warm\":" << (warm ? "true" : "false") << "}";
+
+        std::string response;
+        if (!InvokeXray("pingBatch", payload.str(), response, outErr)) {
+            return false;
         }
-    }
-    std::string configFile = portDigits.empty() ? std::string(PING_CONFIG_FILE) : ("hey-ping-" + portDigits + ".json");
-    std::string configPath = datDir + "/" + configFile;
-    if (!WriteTextFile(configPath, config, message)) {
-        return CreatePingResult(env, false, -1, message);
-    }
+        if (!InvokeSuccess(response, outErr)) {
+            return false;
+        }
+        size_t resultsPos = response.find("\"results\"");
+        if (resultsPos == std::string::npos) {
+            outErr = "libXray pingBatch returned no results.";
+            return false;
+        }
+        std::string itemSlice = response.substr(resultsPos);
+        if (itemSlice.find("\"success\":true") == std::string::npos) {
+            outErr = ExtractJsonStringField(itemSlice, "error");
+            if (outErr.empty()) {
+                outErr = "libXray ping failed.";
+            }
+            return false;
+        }
+        outDelay = ExtractDelay(itemSlice);
+        if (outDelay < 0 || outDelay >= 30000) {
+            outErr = "libXray ping returned no valid delay.";
+            return false;
+        }
+        return true;
+    };
 
-    std::ostringstream payload;
-    payload << "{\"configPath\":\"" << JsonEscape(configPath) << "\","
-            << "\"timeout\":" << timeoutSeconds << ","
-            << "\"url\":\"" << JsonEscape(url) << "\","
-            << "\"proxy\":\"" << JsonEscape(proxy) << "\"}";
-
-    std::string response;
-    if (!InvokeXray("ping", payload.str(), response, message)) {
-        return CreatePingResult(env, false, -1, message);
+    int64_t delay = -1;
+    std::string pingErr;
+    if (runBatch(true, delay, pingErr)) {
+        return CreatePingResult(env, true, delay, "libXray warm ping ok.");
     }
-    std::string err;
-    if (!InvokeSuccess(response, err)) {
-        return CreatePingResult(env, false, -1, err);
+    if (pingErr.find("kept-alive") != std::string::npos || pingErr.find("keep-alive") != std::string::npos) {
+        std::string coldErr;
+        if (runBatch(false, delay, coldErr)) {
+            return CreatePingResult(env, true, delay, "libXray ping ok.");
+        }
+        pingErr = coldErr;
     }
-    // data.delay：成功为真实毫秒；失败/超时为哨兵 PingDelayError(10000)/PingDelayTimeout(11000)。
-    int64_t delay = ExtractDelay(response);
-    if (delay < 0 || delay >= 10000) {
-        return CreatePingResult(env, false, -1, "libXray ping returned no valid delay.");
-    }
-    return CreatePingResult(env, true, delay, "libXray ping ok.");
+    return CreatePingResult(env, false, -1, pingErr);
 }
 
 // Queries the running Xray metrics endpoint. `server` is the expvar URL, e.g.
@@ -771,39 +817,29 @@ napi_value TestXrayConfig(napi_env env, napi_callback_info info)
         return CreateResultQuiet(env, false, "Generated Xray config must contain inbounds and outbounds.");
     }
 
-    CGoStringFunc test = LoadTestXray();
-    if (test == nullptr) {
-        return CreateResultQuiet(env, true, "Preflight skipped: CGoTestXray not exported by libXray.");
-    }
-
+    PrepareXrayAssetDir(workDir);
+    std::string response;
     std::string message;
-    std::string configPath = workDir + "/" + TEST_CONFIG_FILE;
-    if (!WriteTextFile(configPath, config, message)) {
-        return CreateResultQuiet(env, false, message);
+    std::ostringstream payload;
+    payload << "{\"xrayJson\":\"" << JsonEscape(config) << "\"}";
+    if (!InvokeXray("testXray", payload.str(), response, message)) {
+        return CreateResultQuiet(env, true, "Preflight skipped: " + message);
     }
-
-    std::ostringstream request;
-    request << "{\"datDir\":\"" << JsonEscape(workDir) << "\","
-            << "\"configPath\":\"" << JsonEscape(configPath) << "\"}";
-    std::string encoded = Base64Encode(request.str());
-    std::vector<char> buffer(encoded.begin(), encoded.end());
-    buffer.push_back('\0');
-
-    char* raw = test(buffer.data());
-    return BuildCallResult(env, raw, "CGoTestXray returned null.");
+    bool ok = InvokeSuccess(response, message);
+    return CreateResultQuiet(env, ok, response);
 }
 
-// Returns the bundled Xray core version (CallResponse with the version string in
-// `data`). Degrades to ok=false when CGoXrayVersion is not exported.
+// Returns the bundled Xray core version via CGoInvoke(xrayVersion).
 napi_value XrayVersion(napi_env env, napi_callback_info info)
 {
     (void)info;
-    CGoVersionFunc version = LoadXrayVersion();
-    if (version == nullptr) {
-        return CreateResultQuiet(env, false, "Xray version unavailable: CGoXrayVersion not exported by libXray.");
+    std::string response;
+    std::string message;
+    if (!InvokeXray("xrayVersion", "{}", response, message)) {
+        return CreateResultQuiet(env, false, message);
     }
-    char* raw = version();
-    return BuildCallResult(env, raw, "CGoXrayVersion returned null.");
+    bool ok = InvokeSuccess(response, message);
+    return CreateResultQuiet(env, ok, response);
 }
 
 // Counts a geosite/geoip .dat file and lets libXray write the sidecar
@@ -896,13 +932,15 @@ napi_value GetFreePorts(napi_env env, napi_callback_info info)
         count = 16;
     }
 
-    CGoFreePortsFunc getFreePorts = LoadGetFreePorts();
-    if (getFreePorts == nullptr) {
-        return CreateResultQuiet(env, false, "Free ports unavailable: CGoGetFreePorts not exported by libXray.");
+    std::ostringstream payload;
+    payload << "{\"count\":" << count << "}";
+    std::string response;
+    std::string message;
+    if (!InvokeXray("getFreePorts", payload.str(), response, message)) {
+        return CreateResultQuiet(env, false, message);
     }
-
-    char* raw = getFreePorts(static_cast<int64_t>(count));
-    return BuildCallResult(env, raw, "CGoGetFreePorts returned null.");
+    bool ok = InvokeSuccess(response, message);
+    return CreateResultQuiet(env, ok, response);
 }
 
 // Converts v2rayN plain/base64 share text, Xray JSON, or Clash.Meta YAML to a
@@ -922,18 +960,15 @@ napi_value ConvertShareLinksToXrayJson(napi_env env, napi_callback_info info)
         return CreateResultQuiet(env, false, "Share text is empty.");
     }
 
-    CGoStringFunc convert = LoadConvertShareLinksToXrayJson();
-    if (convert == nullptr) {
-        return CreateResultQuiet(
-            env, false, "Share conversion unavailable: CGoConvertShareLinksToXrayJson not exported by libXray.");
+    std::ostringstream payload;
+    payload << "{\"text\":\"" << JsonEscape(text) << "\"}";
+    std::string response;
+    std::string message;
+    if (!InvokeXray("convertShareLinksToXrayJson", payload.str(), response, message)) {
+        return CreateResultQuiet(env, false, message);
     }
-
-    std::string encoded = Base64Encode(text);
-    std::vector<char> buffer(encoded.begin(), encoded.end());
-    buffer.push_back('\0');
-
-    char* raw = convert(buffer.data());
-    return BuildCallResult(env, raw, "CGoConvertShareLinksToXrayJson returned null.");
+    bool ok = InvokeSuccess(response, message);
+    return CreateResultQuiet(env, ok, response);
 }
 
 // Converts a full Xray JSON config to share links through libXray. Kept as a
@@ -953,18 +988,15 @@ napi_value ConvertXrayJsonToShareLinks(napi_env env, napi_callback_info info)
         return CreateResultQuiet(env, false, "Xray config JSON is empty.");
     }
 
-    CGoStringFunc convert = LoadConvertXrayJsonToShareLinks();
-    if (convert == nullptr) {
-        return CreateResultQuiet(
-            env, false, "Share export unavailable: CGOConvertXrayJsonToShareLinks not exported by libXray.");
+    std::ostringstream payload;
+    payload << "{\"xrayJson\":\"" << JsonEscape(config) << "\"}";
+    std::string response;
+    std::string message;
+    if (!InvokeXray("convertXrayJsonToShareLinks", payload.str(), response, message)) {
+        return CreateResultQuiet(env, false, message);
     }
-
-    std::string encoded = Base64Encode(config);
-    std::vector<char> buffer(encoded.begin(), encoded.end());
-    buffer.push_back('\0');
-
-    char* raw = convert(buffer.data());
-    return BuildCallResult(env, raw, "CGOConvertXrayJsonToShareLinks returned null.");
+    bool ok = InvokeSuccess(response, message);
+    return CreateResultQuiet(env, ok, response);
 }
 
 napi_value ValidateConfig(napi_env env, napi_callback_info info)
@@ -1059,10 +1091,10 @@ napi_value StartXray(napi_env env, napi_callback_info info)
     }
 
     std::ostringstream payload;
-    payload << "{\"configJSON\":\"" << JsonEscape(config) << "\"}";
+    payload << "{\"xrayJson\":\"" << JsonEscape(config) << "\"}";
 
     std::string response;
-    if (!InvokeXray("runXrayFromJson", payload.str(), response, message)) {
+    if (!InvokeXray("runXray", payload.str(), response, message)) {
         g_xrayRunning.store(false);
         return CreateResult(env, false, message);
     }
@@ -1292,6 +1324,10 @@ bool LoadSingboxCore(std::string& message)
     g_singboxStart = reinterpret_cast<CGoStringFunc>(dlsym(handle, "CGoStartSingBox"));
     g_singboxStop = reinterpret_cast<CGoStopFunc>(dlsym(handle, "CGoStopSingBox"));
     g_singboxSetTunFd = reinterpret_cast<CGoSetTunFdFunc>(dlsym(handle, "CGoSetTunFd"));
+    // 可选新符号：细粒度流量统计、配置预检 & 延迟测速（兼容旧 libsingbox.so，不存在时不阻断加载）。
+    g_singboxQueryStats = reinterpret_cast<CGoStopFunc>(dlsym(handle, "CGoQuerySingBoxStats"));
+    g_singboxCheckConfig = reinterpret_cast<CGoStringFunc>(dlsym(handle, "CGoCheckSingBoxConfig"));
+    g_singboxPing = reinterpret_cast<CGoStringFunc>(dlsym(handle, "CGoPingSingBox"));
     if (g_singboxStart == nullptr || g_singboxStop == nullptr || g_singboxSetTunFd == nullptr) {
         message = "libsingbox unavailable: required CGo symbols missing.";
         return false;
@@ -1314,12 +1350,18 @@ napi_value SingboxProbe(napi_env env, napi_callback_info info)
     bool hasStart = dlsym(handle, "CGoStartSingBox") != nullptr;
     bool hasStop = dlsym(handle, "CGoStopSingBox") != nullptr;
     bool hasSetTun = dlsym(handle, "CGoSetTunFd") != nullptr;
+    bool hasQueryStats = dlsym(handle, "CGoQuerySingBoxStats") != nullptr;
+    bool hasCheckConfig = dlsym(handle, "CGoCheckSingBoxConfig") != nullptr;
+    bool hasPing = dlsym(handle, "CGoPingSingBox") != nullptr;
     std::ostringstream out;
     out << "libsingbox.so loaded. symbols: "
         << "Version=" << (hasVersion ? "yes" : "no")
         << " Start=" << (hasStart ? "yes" : "no")
         << " Stop=" << (hasStop ? "yes" : "no")
-        << " SetTunFd=" << (hasSetTun ? "yes" : "no");
+        << " SetTunFd=" << (hasSetTun ? "yes" : "no")
+        << " QueryStats=" << (hasQueryStats ? "yes" : "no")
+        << " CheckConfig=" << (hasCheckConfig ? "yes" : "no")
+        << " Ping=" << (hasPing ? "yes" : "no");
     bool ok = hasVersion && hasStart && hasStop && hasSetTun;
     return CreateResultQuiet(env, ok, out.str());
 }
@@ -1456,6 +1498,132 @@ napi_value SingboxStop(napi_env env, napi_callback_info info)
     g_tunRunning.store(false);
     return CreateResult(env, true, "sing-box core stopped.");
 }
+
+// 查询运行中 sing-box 的细粒度（per-outbound）上下行字节统计。
+// 返回 CallResponse JSON（data 为 {"stats":{"outbound":{"proxy":{"uplink":...,"downlink":...}}}}）。
+napi_value SingboxQueryStats(napi_env env, napi_callback_info info)
+{
+    (void)info;
+    if (!g_singboxRunning.load()) {
+        return CreateResultQuiet(env, false, "sing-box is not running.");
+    }
+    std::string message;
+    if (!LoadSingboxCore(message)) {
+        return CreateResultQuiet(env, false, message);
+    }
+    if (g_singboxQueryStats == nullptr) {
+        return CreateResultQuiet(env, false, "Stats unavailable: CGoQuerySingBoxStats not exported by libsingbox.");
+    }
+    char* raw = g_singboxQueryStats();
+    return BuildCallResult(env, raw, "CGoQuerySingBoxStats returned null.");
+}
+
+// 预检 sing-box JSON 配置（不启动监听）。符号缺失时优雅降级返回 ok=true。
+napi_value SingboxCheckConfig(napi_env env, napi_callback_info info)
+{
+    size_t argc = 1;
+    napi_value args[1] = { nullptr };
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc < 1) {
+        return CreateResultQuiet(env, false, "Missing sing-box config JSON.");
+    }
+    std::string config = GetStringArg(env, args[0]);
+    if (config.empty()) {
+        return CreateResultQuiet(env, false, "sing-box config JSON is empty.");
+    }
+    std::string message;
+    if (!LoadSingboxCore(message)) {
+        return CreateResultQuiet(env, false, message);
+    }
+    if (g_singboxCheckConfig == nullptr) {
+        return CreateResultQuiet(env, true, "Preflight skipped: CGoCheckSingBoxConfig not exported.");
+    }
+    std::ostringstream request;
+    request << "{\"config\":\"" << JsonEscape(config) << "\"}";
+    std::string encoded = Base64Encode(request.str());
+    std::vector<char> buffer(encoded.begin(), encoded.end());
+    buffer.push_back('\0');
+    char* raw = g_singboxCheckConfig(buffer.data());
+    return BuildCallResult(env, raw, "CGoCheckSingBoxConfig returned null.");
+}
+
+// 隔离临时 sing-box 实例测真连接延迟（不占端口、不影响运行中隧道），用于 Hysteria2 / TUIC / AnyTLS 等。
+napi_value SingboxPing(napi_env env, napi_callback_info info)
+{
+    size_t argc = 3;
+    napi_value args[3] = { nullptr, nullptr, nullptr };
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc < 2) {
+        return CreatePingResult(env, false, -1, "Missing sing-box ping arguments.");
+    }
+    std::string config = GetStringArg(env, args[0]);
+    std::string url = GetStringArg(env, args[1]);
+    int32_t timeoutSeconds = argc >= 3 ? GetIntArg(env, args[2]) : 8;
+    if (config.empty()) {
+        return CreatePingResult(env, false, -1, "sing-box ping config JSON is empty.");
+    }
+    if (url.empty()) {
+        return CreatePingResult(env, false, -1, "sing-box ping requires a test URL.");
+    }
+    if (timeoutSeconds <= 0) {
+        timeoutSeconds = 8;
+    }
+
+    std::string message;
+    if (!LoadSingboxCore(message)) {
+        return CreatePingResult(env, false, -1, message);
+    }
+    if (g_singboxPing == nullptr) {
+        return CreatePingResult(env, false, -1, "libsingbox unavailable: CGoPingSingBox symbol missing.");
+    }
+
+    std::ostringstream request;
+    request << "{\"config\":\"" << JsonEscape(config) << "\","
+            << "\"url\":\"" << JsonEscape(url) << "\","
+            << "\"timeout\":" << timeoutSeconds << ","
+            << "\"outboundTag\":\"proxy\"}";
+    std::string encoded = Base64Encode(request.str());
+    std::vector<char> buffer(encoded.begin(), encoded.end());
+    buffer.push_back('\0');
+
+    char* raw = g_singboxPing(buffer.data());
+    if (raw == nullptr) {
+        return CreatePingResult(env, false, -1, "CGoPingSingBox returned null.");
+    }
+    std::string response(raw);
+    std::free(raw);
+
+    std::string decoded = Base64Decode(response);
+    if (decoded.find('{') == std::string::npos) {
+        decoded = response;
+    }
+    if (decoded.find("\"success\":true") == std::string::npos) {
+        std::string errMsg;
+        size_t errKey = decoded.find("\"err\":\"");
+        if (errKey != std::string::npos) {
+            size_t start = errKey + 7;
+            size_t end = decoded.find('"', start);
+            errMsg = decoded.substr(start, end == std::string::npos ? std::string::npos : end - start);
+        }
+        return CreatePingResult(env, false, -1, errMsg.empty() ? decoded : errMsg);
+    }
+    // data 为转义 JSON 字符串 "{\"delay\":123}"，兼容 \"delay\": 与 "delay":
+    std::string normalized;
+    normalized.reserve(decoded.size());
+    for (size_t i = 0; i < decoded.size(); i++) {
+        if (decoded[i] == '\\' && i + 1 < decoded.size() && decoded[i + 1] == '"') {
+            normalized.push_back('"');
+            i++;
+        } else {
+            normalized.push_back(decoded[i]);
+        }
+    }
+    int64_t delay = ExtractDelay(normalized);
+    if (delay < 0 || delay >= 30000) {
+        return CreatePingResult(env, false, -1, "libsingbox ping returned no valid delay.");
+    }
+    return CreatePingResult(env, true, delay, "libsingbox ping ok.");
+}
 // =================== [end sing-box second core] ===================
 
 } // namespace
@@ -1483,13 +1651,15 @@ static napi_value Init(napi_env env, napi_value exports)
             napi_default, nullptr },
         { "convertXrayJsonToShareLinks", nullptr, ConvertXrayJsonToShareLinks, nullptr, nullptr, nullptr,
             napi_default, nullptr },
-        // sing-box second core (optional). singboxProbe is UI-thread safe (dlopen only);
-        // the rest must be called from the VPN native thread.
+        // sing-box second core.
         { "singboxProbe", nullptr, SingboxProbe, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "singboxVersion", nullptr, SingboxVersion, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "singboxSetTunFd", nullptr, SingboxSetTunFd, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "singboxStart", nullptr, SingboxStart, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "singboxStop", nullptr, SingboxStop, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "singboxQueryStats", nullptr, SingboxQueryStats, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "singboxCheckConfig", nullptr, SingboxCheckConfig, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "singboxPing", nullptr, SingboxPing, nullptr, nullptr, nullptr, napi_default, nullptr },
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
     return exports;

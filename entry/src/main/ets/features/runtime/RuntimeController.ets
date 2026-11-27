@@ -7,7 +7,7 @@ import { CoreSelectionStore, isSingboxCore } from '../../core/CoreSelection';
 import { ConnectionController, ConnectionSnapshot } from '../../services/ConnectionController';
 import { NetSceneStopFlag } from '../../services/NetSceneStopFlag';
 import { DiagnosticEvent, DiagnosticLog } from '../../services/DiagnosticLog';
-import { clearCoreLog, readCoreLogEntries } from '../../services/CoreLogReader';
+import { clearCoreLog, clearSingboxLog, readCoreLogEntries } from '../../services/CoreLogReader';
 import { LogEntry, normalizeLogLevel } from '../logs/LogModel';
 import { fetchRemoteIpInfo, RemoteIpInfoResult } from '../../services/RemoteIpInfo';
 import { measureRuntimeProfileDelay, RuntimeDelayResult } from '../../services/RuntimeDelay';
@@ -133,7 +133,7 @@ export class RuntimeController {
     const effectiveCore = running ? snap.coreType : await CoreSelectionStore.load(context);
     this.coreLabel = isSingboxCore(effectiveCore) ? 'sing-box' : 'Xray';
     await this.refreshDiagnostics(context, language);
-    this.coreEntries = readCoreLogEntries(context.filesDir);
+    this.coreEntries = readCoreLogEntries(context.filesDir, undefined, effectiveCore);
     this.stats = this.localizeStats(this.stats, language);
     if (this.startedAt <= 0 || this.status !== ConnectionStatus.RUNNING) {
       this.elapsedText = '00:00';
@@ -178,6 +178,7 @@ export class RuntimeController {
     this.logs = [];
     this.diagnosticEntries = [];
     clearCoreLog(context.filesDir);
+    clearSingboxLog(context.filesDir);
     this.coreEntries = [];
     return this.snapshot();
   }
@@ -269,6 +270,10 @@ export class RuntimeController {
     language: AppLanguage,
     startedAt: number
   ): void {
+    if (this.status === ConnectionStatus.RUNNING && this.startedAt === startedAt) {
+      this.connectionDelayTesting = true;
+      this.connectionDelayFailed = false;
+    }
     this.appendRuntimeConnectivityInfo(context, profile, settings, language, startedAt).catch((error: Object) => {
       this.appendLog(formatOne(language, 'log.connectionDelayError', 'error', JSON.stringify(error)));
     });
@@ -281,7 +286,10 @@ export class RuntimeController {
     language: AppLanguage,
     startedAt: number
   ): Promise<void> {
-    const delayResult = await this.measureConnectionDelayInternal(context, profile, settings, language, startedAt);
+    // 刚建链或热切内核（如 Hysteria2 -> mKCP）时系统 VPN 路由/DNS 正在切换，短暂等待
+    // 稳定后再发起自动测速，并在瞬时失败时自动重试一次，避免误闪「测速失败，点按重试」。
+    await this.sleep(600);
+    const delayResult = await this.measureConnectionDelayInternal(context, profile, settings, language, startedAt, true);
     if (delayResult === null) {
       return;
     }
@@ -298,7 +306,7 @@ export class RuntimeController {
     if (this.status !== ConnectionStatus.RUNNING || this.connectionDelayTesting || profile === null || settings === null) {
       return;
     }
-    await this.measureConnectionDelayInternal(context, profile, settings, language, this.startedAt);
+    await this.measureConnectionDelayInternal(context, profile, settings, language, this.startedAt, false);
   }
 
   // 测「当前连接」延迟并把结果写入状态与日志。期间会话变化（断开/热切换重连）时返回 null，
@@ -308,15 +316,27 @@ export class RuntimeController {
     profile: ProxyProfile,
     settings: AppSettings,
     language: AppLanguage,
-    startedAt: number
+    startedAt: number,
+    autoRetryOnce: boolean
   ): Promise<RuntimeDelayResult | null> {
     if (this.status !== ConnectionStatus.RUNNING || this.startedAt !== startedAt) {
       return null;
     }
     this.connectionDelayTesting = true;
-    const delayResult: RuntimeDelayResult = await measureRuntimeProfileDelay(profile, context.filesDir, settings.delayTestUrl);
+    let delayResult: RuntimeDelayResult = await measureRuntimeProfileDelay(profile, context.filesDir, settings.delayTestUrl);
     if (this.status !== ConnectionStatus.RUNNING || this.startedAt !== startedAt) {
       return null;
+    }
+    const isNeutral = delayResult.status === 'unsupported-config' || delayResult.status === DELAY_STATUS_UDP_ONLY;
+    if (autoRetryOnce && !delayResult.ok && !isNeutral) {
+      await this.sleep(800);
+      if (this.status !== ConnectionStatus.RUNNING || this.startedAt !== startedAt) {
+        return null;
+      }
+      delayResult = await measureRuntimeProfileDelay(profile, context.filesDir, settings.delayTestUrl);
+      if (this.status !== ConnectionStatus.RUNNING || this.startedAt !== startedAt) {
+        return null;
+      }
     }
     this.connectionDelayTesting = false;
     this.connectionDelayMs = delayResult.ok ? delayResult.delayMs : -1;
@@ -328,6 +348,12 @@ export class RuntimeController {
       this.appendLog(formatOne(language, 'log.connectionDelayError', 'error', delayResult.status));
     }
     return delayResult;
+  }
+
+  private sleep(durationMs: number): Promise<void> {
+    return new Promise<void>((resolve: () => void) => {
+      setTimeout(resolve, durationMs);
+    });
   }
 
   private resetConnectionDelay(): void {

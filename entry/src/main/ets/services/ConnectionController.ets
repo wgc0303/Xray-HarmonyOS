@@ -2,16 +2,17 @@ import { common } from '@kit.AbilityKit';
 import { vpnExtension } from '@kit.NetworkKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { APP_MODE_PROXY_ONLY, APP_MODE_VPN, AppRuntimeMode, AppSettings, ConnectionStatus, GeneratedXrayConfig, normalizeAppRuntimeMode, ProxyProfile, RuntimeStats } from '../core/Profile';
+import { APP_MODE_PROXY_ONLY, APP_MODE_VPN, AppRuntimeMode, AppSettings, ConnectionStatus, GeneratedXrayConfig, normalizeAppRuntimeMode, ProxyProfile, RuntimeStats, XrayConfigType } from '../core/Profile';
 import { resolveDynamicPolicyGroupConfigJson } from '../core/AdvancedOutboundBuilder';
 import { selectRuntimeLocalSocksPort, shouldExposeLocalHttpProxy, shouldUseDynamicLocalSocksPort, withRuntimeLocalSocksPort } from '../core/LocalProxy';
-import { buildRuntimeXrayConfig, injectXrayLogFile, LOCAL_HTTP_PROXY_PORT, METRICS_PORT, normalizeConfigInput, XRAY_CORE_LOG_FILE } from '../core/XrayConfig';
+import { buildRuntimeXrayConfig, injectXrayLogFile, LOCAL_HTTP_PROXY_PORT, METRICS_PORT, METRICS_SERVER_URL, normalizeConfigInput, XRAY_CORE_LOG_FILE } from '../core/XrayConfig';
 import { normalizeCoreLogLevel } from '../core/ProtocolOptions';
-import { CORE_TYPE_SINGBOX, CORE_TYPE_XRAY, CoreSelectionStore, CoreType, isSingboxCore, isSingboxOnlyProtocol } from '../core/CoreSelection';
+import { CORE_TYPE_SINGBOX, CORE_TYPE_XRAY, CoreSelectionStore, CoreType, isSingboxCore, resolveEffectiveCoreType } from '../core/CoreSelection';
 import { buildSingboxConfig } from '../core/SingboxConfig';
 import { SubscriptionStore } from '../storage/SubscriptionStore';
 import { createStopCommandVpnWant, createStopVpnWant, createVpnWant } from '../vpn/VpnConstants';
-import { getNativeFreePorts, getNativeStats, startNativeXray, stopNativeXray, testNativeXrayConfig } from '../native/HeyNative';
+import { VpnLaunchStore } from '../vpn/VpnLaunchStore';
+import { checkNativeSingboxConfig, getNativeFreePorts, getNativeStats, queryNativeSingboxTraffic, queryNativeTraffic, startNativeSingbox, startNativeXray, stopNativeSingbox, stopNativeXray, testNativeXrayConfig } from '../native/HeyNative';
 import { DiagnosticEvent, DiagnosticLog } from './DiagnosticLog';
 import { clearCoreLog, clearSingboxLog } from './CoreLogReader';
 import { OUTBOUND_DOMAIN_RESOLVER } from './OutboundDomainResolver';
@@ -58,12 +59,21 @@ export class ConnectionController {
     const stats = getNativeStats();
     if (this.status === ConnectionStatus.RUNNING) {
       if (this.runtimeMode === APP_MODE_PROXY_ONLY) {
+        const isSingbox = isSingboxCore(this.effectiveCoreType);
+        const traffic = isSingbox
+          ? queryNativeSingboxTraffic()
+          : queryNativeTraffic(METRICS_SERVER_URL);
+        const uploadBytes = traffic.ok ? traffic.uploadBytes : stats.uploadBytes;
+        const downloadBytes = traffic.ok ? traffic.downloadBytes : stats.downloadBytes;
+        const fallbackMsg = isSingbox
+          ? 'sing-box is running in proxy-only mode.'
+          : 'Xray is running in proxy-only mode.';
         return {
-          uploadBytes: stats.uploadBytes,
-          downloadBytes: stats.downloadBytes,
+          uploadBytes,
+          downloadBytes,
           xrayRunning: true,
           tunRunning: false,
-          lastMessage: stats.lastMessage.length > 0 ? stats.lastMessage : 'Xray is running in proxy-only mode.'
+          lastMessage: stats.lastMessage.length > 0 ? stats.lastMessage : fallbackMsg
         };
       }
       return {
@@ -71,7 +81,9 @@ export class ConnectionController {
         downloadBytes: stats.downloadBytes,
         xrayRunning: true,
         tunRunning: true,
-        lastMessage: 'VPN extension owns the native bridge. Xray is handling the TUN inbound directly.'
+        lastMessage: isSingboxCore(this.effectiveCoreType)
+          ? 'VPN extension owns the native bridge. sing-box is handling the tunnel.'
+          : 'VPN extension owns the native bridge. Xray is handling the TUN inbound directly.'
       };
     }
     return stats;
@@ -92,18 +104,21 @@ export class ConnectionController {
     this.status = ConnectionStatus.STARTING;
     this.lastError = '';
 
-    // 内核分流：sing-box（预览）走独立的配置生成 + native 生命周期。
-    // anytls / tuic 等 sing-box 独有协议 Xray 没有对应 outbound，无论全局开关如何都强制走 sing-box。
+    // 双向无感内核自动分流（不修改用户全局内核偏好）：
+    // 1. 先解析动态策略组，使代理链/策略组内部成员协议也能参与内核判定；
+    // 2. anytls / tuic / hysteria2 或原生 sing-box full 配置自动走 sing-box；
+    // 3. mKCP / XHTTP / QUIC 或原生 Xray full 配置自动走 Xray；
+    // 4. 其余双核通用协议遵循 CoreSelectionStore 全局设置。
     const coreType = await CoreSelectionStore.load(context);
-    const forceSingbox = validation.configType === 'outbound' && isSingboxOnlyProtocol(validation.protocol);
-    const useSingbox = isSingboxCore(coreType) || forceSingbox;
-    this.effectiveCoreType = useSingbox ? CORE_TYPE_SINGBOX : CORE_TYPE_XRAY;
+    const runtimeConfigJson = await this.resolveRuntimeConfigJson(context, validation.normalizedJson, validation.configType);
+    const effectiveCore = resolveEffectiveCoreType(coreType, runtimeConfigJson, validation.configType);
+    const useSingbox = isSingboxCore(effectiveCore);
+    this.effectiveCoreType = effectiveCore;
     if (useSingbox) {
-      return this.startSingbox(context, validation.normalizedJson, validation.configType, settings);
+      return this.startSingbox(context, runtimeConfigJson, validation.configType, settings);
     }
 
     const runtimeSettings = validation.configType === 'full' ? settings : this.resolveRuntimeSettings(settings);
-    const runtimeConfigJson = await this.resolveRuntimeConfigJson(context, validation.normalizedJson, validation.configType);
     const resolvedRuntimeSettings = await OUTBOUND_DOMAIN_RESOLVER.resolve(context, runtimeConfigJson, runtimeSettings, validation.configType);
     this.generatedConfig = buildRuntimeXrayConfig(runtimeConfigJson, resolvedRuntimeSettings, validation.configType);
     // 让核心把分级运行日志落盘，供 Logcat 页读取（绝对路径，VPN 扩展进程与主进程共享沙箱）。
@@ -124,6 +139,7 @@ export class ConnectionController {
       }
       hilog.info(LOG_DOMAIN, LOG_TAG, 'Calling startVpnExtensionAbility, configBytes=%{public}d',
         this.generatedConfig.configJson.length);
+      VpnLaunchStore.write(context.filesDir, this.generatedConfig.configJson, CORE_TYPE_XRAY);
       await this.withTimeout(vpnExtension.startVpnExtensionAbility(createVpnWant(
         this.generatedConfig.configJson
       )), START_VPN_TIMEOUT_MS, '启动 VPN 超时：系统 VPN 授权服务没有响应。若 hilog 中出现 com.huawei.hmos.vpndialog bundle not exist，说明当前系统镜像缺少 VPN 授权组件，请改用真机测试。');
@@ -135,6 +151,7 @@ export class ConnectionController {
         throw new Error('启动 VPN 未确认完成：VPN 扩展没有回写启动完成状态。');
       }
       if (startEvent.message === VPN_START_FAILED_MESSAGE) {
+        await this.stopFailedVpnExtension();
         throw new Error(this.formatDiagnosticEvent(startEvent));
       }
       this.status = ConnectionStatus.RUNNING;
@@ -149,39 +166,43 @@ export class ConnectionController {
     return this.getSnapshot();
   }
 
-  // sing-box 内核启动路径（预览）：仅支持 VPN 模式 + 单节点（outbound）配置。
+  // sing-box 内核启动路径：支持单节点、代理链、策略组（含动态订阅）、原生完整配置以及 VPN / 仅代理模式。
   private async startSingbox(
     context: common.Context,
-    normalizedJson: string,
-    configType: string | undefined,
+    runtimeConfigJson: string,
+    configType: XrayConfigType | undefined,
     settings?: AppSettings
   ): Promise<ConnectionSnapshot> {
-    const mode = normalizeAppRuntimeMode(settings?.mode, APP_MODE_VPN);
-    if (mode === APP_MODE_PROXY_ONLY) {
-      this.status = ConnectionStatus.ERROR;
-      this.lastError = 'sing-box 预览暂仅支持 VPN 模式，请切回 VPN 模式或改用 Xray 内核。';
-      return this.getSnapshot();
-    }
-    if (configType !== undefined && configType !== 'outbound') {
-      this.status = ConnectionStatus.ERROR;
-      this.lastError = 'sing-box 预览暂仅支持单节点配置（不支持代理链 / 策略组 / 完整配置）。';
-      return this.getSnapshot();
-    }
+    const runtimeSettings = configType === 'full' ? settings : this.resolveRuntimeSettings(settings);
+    const mode = normalizeAppRuntimeMode(runtimeSettings?.mode ?? settings?.mode, APP_MODE_VPN);
 
     clearSingboxLog(context.filesDir);
-    const generated = buildSingboxConfig(normalizedJson, settings, context.filesDir);
+    const generated = buildSingboxConfig(runtimeConfigJson, runtimeSettings, context.filesDir, configType);
     if (!generated.ok) {
       this.status = ConnectionStatus.ERROR;
       this.lastError = generated.message;
       return this.getSnapshot();
     }
 
-    this.generatedConfig = { configJson: generated.configJson };
-    this.runtimeMode = APP_MODE_VPN;
+    this.generatedConfig = {
+      configJson: generated.configJson,
+      socksHost: generated.socksHost,
+      socksPort: generated.socksPort,
+      httpProxyHost: generated.httpProxyHost,
+      httpProxyPort: generated.httpProxyPort
+    };
+    this.runtimeMode = mode;
     const requestedAt = Date.now();
     try {
+      if (this.runtimeMode === APP_MODE_PROXY_ONLY) {
+        this.startSingboxProxyOnly(context);
+        this.status = ConnectionStatus.RUNNING;
+        this.startedAt = Date.now();
+        return this.getSnapshot();
+      }
       hilog.info(LOG_DOMAIN, LOG_TAG, 'Calling startVpnExtensionAbility (sing-box), configBytes=%{public}d',
         generated.configJson.length);
+      VpnLaunchStore.write(context.filesDir, generated.configJson, CORE_TYPE_SINGBOX);
       await this.withTimeout(vpnExtension.startVpnExtensionAbility(createVpnWant(
         generated.configJson,
         CORE_TYPE_SINGBOX
@@ -193,6 +214,7 @@ export class ConnectionController {
         throw new Error('启动 sing-box 未确认完成：VPN 扩展没有回写启动完成状态。');
       }
       if (startEvent.message === VPN_START_FAILED_MESSAGE) {
+        await this.stopFailedVpnExtension();
         throw new Error(this.formatDiagnosticEvent(startEvent));
       }
       this.status = ConnectionStatus.RUNNING;
@@ -200,10 +222,39 @@ export class ConnectionController {
     } catch (error) {
       const businessError = error as BusinessError;
       this.status = ConnectionStatus.ERROR;
-      this.lastError = `启动 sing-box 失败：${businessError.message ?? JSON.stringify(error)}`;
+      const action = this.runtimeMode === APP_MODE_PROXY_ONLY ? '启动 sing-box 仅代理模式失败' : '启动 sing-box 失败';
+      this.lastError = `${action}：${businessError.message ?? JSON.stringify(error)}`;
       hilog.error(LOG_DOMAIN, LOG_TAG, 'sing-box start failed: %{public}s', this.lastError);
     }
     return this.getSnapshot();
+  }
+
+  private startSingboxProxyOnly(context: common.Context): void {
+    if (this.generatedConfig === null) {
+      throw new Error('仅代理模式缺少 sing-box 运行配置。');
+    }
+    DiagnosticLog.append(context, {
+      at: Date.now(),
+      level: 'info',
+      source: 'proxy',
+      message: 'sing-box proxy-only start requested.',
+      details: `configBytes=${this.generatedConfig.configJson.length}`
+    });
+    const check = checkNativeSingboxConfig(this.generatedConfig.configJson);
+    if (!check.ok) {
+      throw new Error(check.message);
+    }
+    const sbResult = startNativeSingbox(this.generatedConfig.configJson, context.filesDir);
+    if (!sbResult.ok) {
+      throw new Error(sbResult.message);
+    }
+    DiagnosticLog.append(context, {
+      at: Date.now(),
+      level: 'info',
+      source: 'proxy',
+      message: 'sing-box proxy-only mode started.',
+      details: sbResult.message
+    });
   }
 
   private startProxyOnly(context: common.Context): void {
@@ -322,23 +373,32 @@ export class ConnectionController {
   }
 
   private stopProxyOnly(context: common.Context): void {
+    const isSingbox = isSingboxCore(this.effectiveCoreType);
     DiagnosticLog.append(context, {
       at: Date.now(),
       level: 'info',
       source: 'proxy',
-      message: 'Proxy-only stop requested.'
+      message: isSingbox ? 'sing-box proxy-only stop requested.' : 'Proxy-only stop requested.'
     });
-    const xrayResult = stopNativeXray();
-    if (!xrayResult.ok) {
-      throw new Error(xrayResult.message);
+    const stopResult = isSingbox ? stopNativeSingbox() : stopNativeXray();
+    if (!stopResult.ok) {
+      throw new Error(stopResult.message);
     }
     DiagnosticLog.append(context, {
       at: Date.now(),
       level: 'info',
       source: 'proxy',
-      message: 'Proxy-only mode stopped.',
-      details: xrayResult.message
+      message: isSingbox ? 'sing-box proxy-only mode stopped.' : 'Proxy-only mode stopped.',
+      details: stopResult.message
     });
+  }
+
+  private async stopFailedVpnExtension(): Promise<void> {
+    try {
+      await vpnExtension.stopVpnExtensionAbility(createStopVpnWant());
+    } catch (_error) {
+      // best-effort cleanup so a failed extension does not remain stuck
+    }
   }
 
   private async waitForDiagnosticEvent(

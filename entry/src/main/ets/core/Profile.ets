@@ -123,9 +123,10 @@ export const VPN_INTERFACE_ADDRESS_CONFIGS: Array<VpnInterfaceAddressConfig> = [
 ];
 
 export const DEFAULT_VPN_INTERFACE_ADDRESS_INDEX: number = 0;
-// 探测端点默认留空，由用户自行填写。留空时延迟测试退化为到服务器的 TCP 握手时延，
-// 出口地址查询不发起请求。应用不预置任何探测目标。
-export const DEFAULT_DELAY_TEST_URL: string = '';
+// 默认预置多个常用 HTTP 204/连通性探测端点（逗号分隔，按顺序自动回退），不额外引入目标站 TLS 握手 RTT，
+// 便于 mKCP 等纯 UDP 节点开箱即可测真延迟；用户可在「设置 → 通用偏好 → 进阶 → 真连接延迟测试网址」中自定义覆盖。
+export const DEFAULT_DELAY_TEST_URL: string =
+  'http://www.gstatic.com/generate_204,http://cp.cloudflare.com/generate_204,http://www.apple.com/library/test/success.html';
 export const DEFAULT_IP_API_URL: string = '';
 export const VPN_BYPASS_LAN_FOLLOW_CONFIG: string = '0';
 export const VPN_BYPASS_LAN_BYPASS: string = '1';
@@ -240,9 +241,36 @@ export function normalizeHomeDelayTestInterval(value: number | undefined, fallba
   return minutes;
 }
 
+function splitDelayTestUrls(value: string | undefined): Array<string> {
+  const raw = (value ?? '').trim();
+  if (raw.length === 0) {
+    return [];
+  }
+  const parts = raw.split(/[,;\r\n]+/);
+  const result = new Array<string>();
+  const seen = new Set<string>();
+  for (let index = 0; index < parts.length; index++) {
+    const item = parts[index].trim();
+    if (item.length === 0 || seen.has(item)) {
+      continue;
+    }
+    seen.add(item);
+    result.push(item);
+  }
+  return result;
+}
+
+export function resolveDelayTestUrls(value: string | undefined, fallback: string = DEFAULT_DELAY_TEST_URL): Array<string> {
+  const urls = splitDelayTestUrls(value);
+  if (urls.length > 0) {
+    return urls;
+  }
+  return splitDelayTestUrls(fallback);
+}
+
 export function resolveDelayTestUrl(value: string | undefined, fallback: string = DEFAULT_DELAY_TEST_URL): string {
-  const url = (value ?? '').trim();
-  return url.length > 0 ? url : fallback;
+  const urls = resolveDelayTestUrls(value, fallback);
+  return urls.length > 0 ? urls[0] : '';
 }
 
 export function normalizeUiModeNight(value: string | undefined, fallback: AppUiModeNight = UI_MODE_NIGHT_SYSTEM): AppUiModeNight {

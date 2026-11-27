@@ -16,21 +16,22 @@ import { parseManualOutboundEditState } from '../main/ets/core/ManualOutboundEdi
 import { buildManualHysteria2Outbound, buildManualWireguardOutbound } from '../main/ets/core/ManualOutboundBuilder';
 import { clearVisiblePerAppPackages, exportPerAppProxyList, importPerAppProxyList, invertVisiblePerAppPackages, normalizePerAppPackageList, selectAllPerAppPackages } from '../main/ets/core/PerAppProxy';
 import { shouldShowProxySharingStartWarning } from '../main/ets/core/ProxySharingWarning';
-import { APP_MODE_PROXY_ONLY, APP_MODE_VPN, AppSettings, ConnectionStatus, DEFAULT_DELAY_TEST_URL, DEFAULT_HEV_TUN_LOG_LEVEL, DEFAULT_HEV_TUN_RW_TIMEOUT, DEFAULT_IP_API_URL, DEFAULT_VPN_MTU, OUTBOUND_DOMAIN_RESOLVE_DNS_HOSTS, OUTBOUND_DOMAIN_RESOLVE_NONE, OUTBOUND_DOMAIN_RESOLVE_REPLACE, OutboundDomainResolveMethod, normalizeAppRuntimeMode, normalizeHevTunLogLevel, normalizeHevTunRwTimeout, normalizeRealPingConcurrency, normalizeRoutingDomainStrategy, normalizeUiModeNight, ProxyNode, resolveDelayTestUrl, RoutingRule, RuntimeStats, SubscriptionGroup } from '../main/ets/core/Profile';
+import { APP_MODE_PROXY_ONLY, APP_MODE_VPN, AppSettings, ConnectionStatus, DEFAULT_DELAY_TEST_URL, DEFAULT_HEV_TUN_LOG_LEVEL, DEFAULT_HEV_TUN_RW_TIMEOUT, DEFAULT_IP_API_URL, DEFAULT_VPN_MTU, OUTBOUND_DOMAIN_RESOLVE_DNS_HOSTS, OUTBOUND_DOMAIN_RESOLVE_NONE, OUTBOUND_DOMAIN_RESOLVE_REPLACE, OutboundDomainResolveMethod, normalizeAppRuntimeMode, normalizeHevTunLogLevel, normalizeHevTunRwTimeout, normalizeRealPingConcurrency, normalizeRoutingDomainStrategy, normalizeUiModeNight, ProxyNode, resolveDelayTestUrl, resolveDelayTestUrls, RoutingRule, RuntimeStats, SubscriptionGroup } from '../main/ets/core/Profile';
 import { BUILTIN_GEO_DATA_FILE_NAMES, GEOIP_FILE_NAME, GEOSITE_FILE_NAME, buildAssetDownloadUrl } from '../main/ets/core/GeoAssets';
-import { DELAY_TEST_SOCKS_PORT, LOCAL_HTTP_PROXY_LAN_HOST, LOCAL_HTTP_PROXY_PORT, LOCAL_SOCKS_PROXY_PORT, UNIDENTIFIED_PROCESS_PACKAGE, buildDelayTestConfig, buildRuntimeXrayConfig, buildXrayConfig, buildXrayConfigWithSettings, canUseProcessRouting, collectOutboundDomainPreResolveHosts, normalizeFullConfigRoutingProcesses, normalizeOutboundInput, normalizeRoutingRuleProcesses, validateFullConfigJson, validateOutboundJson, validatePolicyGroupConfigJson, validateProxyChainConfigJson, withOutboundDomainResolvedHosts, injectXrayLogFile } from '../main/ets/core/XrayConfig';
+import { DELAY_TEST_SOCKS_PORT, LOCAL_HTTP_PROXY_LAN_HOST, LOCAL_HTTP_PROXY_PORT, LOCAL_SOCKS_PROXY_PORT, UNIDENTIFIED_PROCESS_PACKAGE, buildDelayTestConfig, buildRuntimeXrayConfig, buildXrayConfig, buildXrayConfigWithSettings, canUseProcessRouting, collectOutboundDomainPreResolveHosts, normalizeConfigInput, normalizeFullConfigRoutingProcesses, normalizeOutboundInput, normalizeRoutingRuleProcesses, validateFullConfigJson, validateOutboundJson, validatePolicyGroupConfigJson, validateProxyChainConfigJson, withOutboundDomainResolvedHosts, injectXrayLogFile } from '../main/ets/core/XrayConfig';
 import { CONTROL_SHORTCUT_ACTION_PARAM, CONTROL_SHORTCUT_GUID_PARAM, CONTROL_SHORTCUT_NODE_ID_PARAM, CONTROL_SHORTCUT_URI_PARAM, TASKER_EXTRA_BUNDLE_GUID_PARAM, TASKER_EXTRA_BUNDLE_SWITCH_PARAM, controlUriFromShortcutParameters, deepLinkUriFromWant, parseDeepLink } from '../main/ets/core/DeepLink';
 import { HARMONY_SEND_DATA_ACTION, HARMONY_SHARE_ABSTRACT_KEY, HARMONY_SHARE_URL_KEY, HARMONY_TEXT_MIME_TYPE, SharedTextWantLike, extractSharedTextFromWant, isSharedTextWant } from '../main/ets/core/SharedTextImport';
 import { extractOutboundsFromXrayConfig } from '../main/ets/core/XrayOutbounds';
 import { SUPPORTED_SHARE_LINK_SCHEMES, buildUnsupportedShareLinkMessage, formatOutboundJsonToShareLink, isSupportedShareLink, parseShareLinkToOutboundJson } from '../main/ets/core/ShareLinkParser';
-import { buildSingboxConfig } from '../main/ets/core/SingboxConfig';
+import { buildSingboxConfig, buildSingboxDelayTestConfig, isSingboxFullConfigJson } from '../main/ets/core/SingboxConfig';
+import { parseTrafficResponse } from '../main/ets/native/HeyNative';
 import { exportRoutingRulesJson, importRoutingRulesJson } from '../main/ets/core/RoutingRules';
 import { buildConfigBackup, parseConfigBackup, serializeConfigBackup, CONFIG_BACKUP_APP_TAG, CONFIG_BACKUP_VERSION } from '../main/ets/core/ConfigBackup';
 import { CustomAssetUrl } from '../main/ets/storage/AssetStore';
 import { ProxyProfile, SubscriptionProfile } from '../main/ets/core/Profile';
 import { decideRuntimeSettingsRestart } from '../main/ets/core/SettingsChange';
 import { decideActiveNodeRemovalAction, decideConfigChangeAction, decideNodeSwitchAction } from '../main/ets/core/RuntimeReconnect';
-import { isSingboxOnlyProtocol, requiredCoreForProtocol, CORE_TYPE_SINGBOX, CORE_TYPE_XRAY } from '../main/ets/core/CoreSelection';
+import { configRequiresSingbox, isSingboxOnlyProtocol, isXrayOnlyNetwork, requiredCoreForProtocol, resolveEffectiveCoreType, CORE_TYPE_SINGBOX, CORE_TYPE_XRAY } from '../main/ets/core/CoreSelection';
 import {
   DEFAULT_SUBSCRIPTION_UPDATE_INTERVAL_MINUTES,
   MIN_SUBSCRIPTION_UPDATE_INTERVAL_MINUTES,
@@ -251,6 +252,11 @@ export default function localUnitTest() {
       expect(resolveImportedNodeName('{"tag":"  Primary  ","remarks":"Remark","name":"Name"}', 'Fallback')).assertEqual('Primary');
       expect(resolveImportedNodeName('{"remarks":"  Remark  ","name":"Name"}', 'Fallback')).assertEqual('Remark');
       expect(resolveImportedNodeName('{"name":"  Name  "}', 'Fallback')).assertEqual('Name');
+      expect(resolveImportedNodeName('{"protocol":"vless","tag":"proxy","settings":{"vnext":[{"address":"1.2.3.4","port":443}]},"streamSettings":{"network":"grpc"}}', '链接导入')).assertEqual('VLESS-gRPC-443');
+      expect(resolveImportedNodeName('{"protocol":"vless","tag":"proxy","settings":{"vnext":[{"address":"1.2.3.4","port":443}]},"streamSettings":{"network":"raw"}}', '链接导入')).assertEqual('VLESS-RAW-443');
+      expect(resolveImportedNodeName('{"protocol":"vmess","tag":"proxy","settings":{"vnext":[{"address":"1.2.3.4","port":10086}]},"streamSettings":{"network":"kcp"}}', '链接导入')).assertEqual('VMess-mKCP-10086');
+      expect(resolveImportedNodeName('{"protocol":"hysteria2","tag":"proxy","settings":{"servers":[{"address":"hy2.example.com","port":8443}]}}', '扫码导入')).assertEqual('Hysteria2-QUIC-8443');
+      expect(resolveImportedNodeName('{"protocol":"wireguard","tag":"proxy","settings":{"peers":[{"endpoint":"1.2.3.4:51820"}]}}', '链接导入')).assertEqual('WireGuard-UDP-51820');
       expect(resolveImportedNodeName('{"protocol":"vless"}', '  Scan Fallback  ')).assertEqual('Scan Fallback');
       expect(resolveImportedNodeName('{', '')).assertEqual('链接导入');
     });
@@ -715,7 +721,7 @@ export default function localUnitTest() {
     });
 
     it('resolves editable json config node names', 0, () => {
-      expect(resolveJsonConfigNodeName(VLESS_REALITY_OUTBOUND, 'outbound')).assertEqual('proxy');
+      expect(resolveJsonConfigNodeName(VLESS_REALITY_OUTBOUND, 'outbound')).assertEqual('VLESS-TCP-443');
       expect(resolveJsonConfigNodeName(FULL_XRAY_CONFIG, 'full')).assertEqual('Custom full config');
       expect(resolveJsonConfigNodeName('{"type":"policy-group","name":"PG","outbounds":[]}', 'policy-group')).assertEqual('PG');
       expect(resolveJsonConfigNodeName('{', 'full', 'Fallback')).assertEqual('Fallback');
@@ -2162,17 +2168,28 @@ export default function localUnitTest() {
       expect(normalizeHevTunRwTimeout(undefined)).assertEqual(DEFAULT_HEV_TUN_RW_TIMEOUT);
       expect(normalizeHevTunRwTimeout(' 10 , 20 ')).assertEqual('10,20');
       expect(normalizeHevTunRwTimeout('10')).assertEqual(DEFAULT_HEV_TUN_RW_TIMEOUT);
-      expect(resolveDelayTestUrl(undefined)).assertEqual(DEFAULT_DELAY_TEST_URL);
-      expect(resolveDelayTestUrl('')).assertEqual(DEFAULT_DELAY_TEST_URL);
+      const expectedDefaultUrls = resolveDelayTestUrls(DEFAULT_DELAY_TEST_URL);
+      expect(expectedDefaultUrls.length).assertEqual(3);
+      expect(resolveDelayTestUrl(undefined)).assertEqual(expectedDefaultUrls[0]);
+      expect(resolveDelayTestUrl('')).assertEqual(expectedDefaultUrls[0]);
       expect(resolveDelayTestUrl('  https://probe.example/ping  ')).assertEqual('https://probe.example/ping');
-      // 出厂不带探测地址；只用用户填写的那一个，不追加任何内置回退。
-      expect(DEFAULT_DELAY_TEST_URL).assertEqual('');
       const defaultUrls = resolveRuntimeDelayTestUrls('');
-      expect(defaultUrls.length).assertEqual(1);
-      expect(defaultUrls[0]).assertEqual('');
+      expect(defaultUrls.length).assertEqual(3);
+      expect(defaultUrls[0]).assertEqual(expectedDefaultUrls[0]);
       const customUrls = resolveRuntimeDelayTestUrls('https://probe.example/ping');
       expect(customUrls.length).assertEqual(1);
       expect(customUrls[0]).assertEqual('https://probe.example/ping');
+      // 多地址解析：支持逗号/分号/换行分隔并去重，单地址消费者取首个。
+      const multiRaw = ' https://a.example/204 , https://b.example/204;\nhttps://a.example/204\nhttps://c.example/204 ';
+      const multiUrls = resolveDelayTestUrls(multiRaw);
+      expect(multiUrls.length).assertEqual(3);
+      expect(multiUrls[0]).assertEqual('https://a.example/204');
+      expect(multiUrls[1]).assertEqual('https://b.example/204');
+      expect(multiUrls[2]).assertEqual('https://c.example/204');
+      expect(resolveDelayTestUrl(multiRaw)).assertEqual('https://a.example/204');
+      const runtimeMulti = resolveRuntimeDelayTestUrls(multiRaw);
+      expect(runtimeMulti.length).assertEqual(3);
+      expect(runtimeMulti[2]).assertEqual('https://c.example/204');
       expect(canMeasureRuntimeDelayProfile({
         id: 'p1',
         name: 'ordinary',
@@ -3014,9 +3031,10 @@ export default function localUnitTest() {
       expect(kcp.outboundJson).assertContain('"kcpSettings"');
       expect(kcp.outboundJson).assertContain('"mtu": 1200');
       expect(kcp.outboundJson).assertContain('"tti": 30');
-      expect(kcp.outboundJson).assertContain('"type": "header-dns"');
-      expect(kcp.outboundJson).assertContain('"domain": "dns.example"');
-      expect(kcp.outboundJson).assertContain('"password": "test-seed"');
+      expect(kcp.outboundJson).assertContain('"type": "mkcp-legacy"');
+      expect(kcp.outboundJson).assertContain('"header": "dns"');
+      expect(kcp.outboundJson).assertContain('"value": "dns.example"');
+      expect(kcp.outboundJson).assertContain('"value": "test-seed"');
       const exportedKcp = formatOutboundJsonToShareLink(kcp.outboundJson, 'kcp');
       expect(exportedKcp).assertContain('type=kcp');
       expect(exportedKcp).assertContain('headerType=dns');
@@ -3031,8 +3049,9 @@ export default function localUnitTest() {
       const importedVmess = parseShareLinkToOutboundJson(exportedVmess);
       expect(importedVmess.success).assertTrue();
       expect(importedVmess.outboundJson).assertContain('"network": "kcp"');
-      expect(importedVmess.outboundJson).assertContain('"type": "header-wechat"');
-      expect(importedVmess.outboundJson).assertContain('"password": "vmess-seed"');
+      expect(importedVmess.outboundJson).assertContain('"type": "mkcp-legacy"');
+      expect(importedVmess.outboundJson).assertContain('"header": "wechat"');
+      expect(importedVmess.outboundJson).assertContain('"value": "vmess-seed"');
     });
 
     it('round-trips the protocol spec finalMask fm share parameter', 0, () => {
@@ -4067,6 +4086,162 @@ export default function localUnitTest() {
       const c = cfg(['home'], false);
       expect(decide({ kind: 'none' }, c, true)).assertEqual('noop');
       expect(decide({ kind: 'other' }, c, true)).assertEqual('noop');
+    });
+  });
+
+  describe('mkcpAndSingboxFullCapabilities', () => {
+    it('migrates legacy VMess-mKCP finalmask and kcpSettings and disables mux on kcp', 0, () => {
+      const legacyFinalMaskVmess = '{"protocol":"vmess","tag":"proxy","settings":{"vnext":[{"address":"kcp.example.com","port":443,"users":[{"id":"00000000-0000-0000-0000-000000000000","alterId":0,"security":"auto"}]}]},"streamSettings":{"network":"kcp","kcpSettings":{"mtu":1350,"tti":50},"finalmask":{"udp":[{"type":"header-wechat"},{"type":"mkcp-aes128gcm","settings":{"password":"s1"}}]}}}';
+      const settings = buildSettingsFixture();
+      settings.muxEnabled = true;
+      const runtime = buildRuntimeXrayConfig(legacyFinalMaskVmess, settings, 'outbound');
+      expect(runtime.configJson).assertContain('"type": "mkcp-legacy"');
+      expect(runtime.configJson).assertContain('"value": "s1"');
+      expect(runtime.configJson).assertContain('"header": "wechat"');
+      expect(runtime.configJson.indexOf('mkcp-aes128gcm')).assertEqual(-1);
+      expect(runtime.configJson.indexOf('header-wechat')).assertEqual(-1);
+      // 加密层(s1)必须排在伪装头(wechat)之前（NewFinalMask 反转后 wechat 在最外层报头）
+      expect(runtime.configJson.indexOf('"value": "s1"') < runtime.configJson.indexOf('"header": "wechat"')).assertTrue();
+      // mKCP 不叠加 Xray Mux
+      expect(runtime.configJson.indexOf('"mux": {\n        "enabled": true')).assertEqual(-1);
+
+      // 旧版 kcpSettings.header + seed 自动迁移到 finalmask.udp
+      const oldKcpSettingsVmess = '{"protocol":"vmess","tag":"proxy","settings":{"vnext":[{"address":"kcp.example.com","port":443,"users":[{"id":"00000000-0000-0000-0000-000000000000","alterId":0,"security":"auto"}]}]},"streamSettings":{"network":"kcp","kcpSettings":{"mtu":1350,"tti":50,"seed":"old-seed","header":{"type":"srtp"}}}}';
+      const migrated = buildRuntimeXrayConfig(oldKcpSettingsVmess, settings, 'outbound');
+      expect(migrated.configJson).assertContain('"type": "mkcp-legacy"');
+      expect(migrated.configJson).assertContain('"value": "old-seed"');
+      expect(migrated.configJson).assertContain('"header": "srtp"');
+
+      // sing-box 应明确拒绝 mKCP 节点
+      const sbRejected = buildSingboxConfig(legacyFinalMaskVmess, settings, '/tmp', 'outbound');
+      expect(sbRejected.ok).assertFalse();
+      expect(sbRejected.message).assertContain('mKCP');
+    });
+
+    it('builds sing-box proxy-chain with detour and direct dns rules for all hops', 0, () => {
+      const nodes = buildAdvancedNodeFixture();
+      const built = buildProxyChainConfigFromNodes('Chain', nodes);
+      expect(built.success).assertTrue();
+      const sb = buildSingboxConfig(built.configJson, buildSettingsFixture(), '/data/files', 'proxy-chain');
+      expect(sb.ok).assertTrue();
+      expect(sb.configJson).assertContain('"tag":"proxy"');
+      expect(sb.configJson).assertContain('"tag":"proxy-chain-1"');
+      expect(sb.configJson).assertContain('"detour":"proxy-chain-1"');
+      expect(sb.configJson).assertContain('"action":"hijack-dns"');
+      expect(sb.configJson).assertContain('"action":"sniff"');
+      expect(sb.configJson).assertContain('"output":"/data/files/singbox-core.log"');
+    });
+
+    it('builds sing-box policy-group for roundRobin, random, leastPing with and without test url', 0, () => {
+      const nodes = buildAdvancedNodeFixture();
+      const rr = buildPolicyGroupConfigFromNodes('RR', 'roundRobin', nodes);
+      const sbRr = buildSingboxConfig(rr.configJson, buildSettingsFixture(), '/data/files', 'policy-group');
+      expect(sbRr.ok).assertTrue();
+      expect(sbRr.configJson).assertContain('"type":"hey-balance"');
+      expect(sbRr.configJson).assertContain('"strategy":"roundRobin"');
+      expect(sbRr.configJson).assertContain('"proxy-policy-group-1"');
+      expect(sbRr.configJson).assertContain('"proxy-policy-group-2"');
+
+      const rnd = buildPolicyGroupConfigFromNodes('RND', 'random', nodes);
+      const sbRnd = buildSingboxConfig(rnd.configJson, buildSettingsFixture(), '/data/files', 'policy-group');
+      expect(sbRnd.ok).assertTrue();
+      expect(sbRnd.configJson).assertContain('"strategy":"random"');
+
+      const lp = buildPolicyGroupConfigFromNodes('LP', 'leastPing', nodes);
+      const settingsDefaultUrl = buildSettingsFixture();
+      settingsDefaultUrl.delayTestUrl = '';
+      const sbDefaultUrlTest = buildSingboxConfig(lp.configJson, settingsDefaultUrl, '/data/files', 'policy-group');
+      expect(sbDefaultUrlTest.ok).assertTrue();
+      expect(sbDefaultUrlTest.configJson).assertContain('"type":"urltest"');
+      expect(sbDefaultUrlTest.configJson).assertContain('"url":"http://www.gstatic.com/generate_204"');
+
+      const settingsWithUrl = buildSettingsFixture();
+      settingsWithUrl.delayTestUrl = 'https://probe.example/204,https://backup.example/204';
+      const sbUrlTest = buildSingboxConfig(lp.configJson, settingsWithUrl, '/data/files', 'policy-group');
+      expect(sbUrlTest.ok).assertTrue();
+      expect(sbUrlTest.configJson).assertContain('"type":"urltest"');
+      expect(sbUrlTest.configJson).assertContain('"url":"https://probe.example/204"');
+    });
+
+    it('validates and builds sing-box full configs and proxy-only mode', 0, () => {
+      const nativeSbFull = '{"log":{"level":"info"},"inbounds":[{"type":"tun","tag":"tun-in"}],"outbounds":[{"type":"shadowsocks","tag":"proxy","server":"1.2.3.4","server_port":8388,"method":"aes-256-gcm","password":"p"},{"type":"direct","tag":"direct"}],"route":{"final":"proxy"}}';
+      expect(isSingboxFullConfigJson(nativeSbFull)).assertTrue();
+      const validated = normalizeConfigInput(nativeSbFull);
+      expect(validated.valid).assertTrue();
+      expect(validated.configType).assertEqual('full');
+
+      const vpnSettings = buildSettingsFixture();
+      vpnSettings.ipv6Enabled = false;
+      const sbFullVpn = buildSingboxConfig(validated.normalizedJson, vpnSettings, '/data/files', 'full');
+      expect(sbFullVpn.ok).assertTrue();
+      expect(sbFullVpn.configJson.indexOf('"type":"tun"')).assertEqual(-1);
+      expect(sbFullVpn.configJson).assertContain('"listen_port":18082');
+      expect(sbFullVpn.configJson).assertContain('"::/0"');
+      expect(sbFullVpn.configJson).assertContain('"action":"reject"');
+
+      // 仅代理模式：不创建 18082，开放本地 SOCKS + 鉴权 + 局域网监听
+      const proxyOnlySettings = buildSettingsFixture();
+      proxyOnlySettings.mode = 'Proxy only';
+      proxyOnlySettings.localSocksPort = 19080;
+      proxyOnlySettings.localSocksUsername = 'alice';
+      proxyOnlySettings.localSocksPassword = 'secret';
+      proxyOnlySettings.proxySharingEnabled = true;
+      const sbProxyOnly = buildSingboxConfig(TROJAN_OUTBOUND, proxyOnlySettings, '/data/files', 'outbound');
+      expect(sbProxyOnly.ok).assertTrue();
+      expect(sbProxyOnly.configJson.indexOf('18082')).assertEqual(-1);
+      expect(sbProxyOnly.configJson).assertContain('"listen":"0.0.0.0"');
+      expect(sbProxyOnly.configJson).assertContain('"listen_port":19080');
+      expect(sbProxyOnly.configJson).assertContain('"username":"alice"');
+      expect(sbProxyOnly.socksPort).assertEqual(19080);
+
+      // Xray 完整配置传给 sing-box 应返回明确错误
+      const xrayToSb = buildSingboxConfig(FULL_XRAY_CONFIG, vpnSettings, '/data/files', 'full');
+      expect(xrayToSb.ok).assertFalse();
+    });
+
+    it('parses fine-grained sing-box traffic stats and sing-box core logs', 0, () => {
+      const innerStats = '{"stats":{"outbound":{"proxy":{"uplink":1024,"downlink":4096},"direct":{"uplink":200,"downlink":300},"block":{"uplink":9999,"downlink":9999}}}}';
+      const callResp = `{"success":true,"data":${JSON.stringify(innerStats)}}`;
+      const stats = parseTrafficResponse(callResp);
+      expect(stats.ok).assertTrue();
+      expect(stats.uploadBytes).assertEqual(1224);
+      expect(stats.downloadBytes).assertEqual(4396);
+      expect(stats.byOutbound?.['proxy']?.uplink).assertEqual(1024);
+      expect(stats.byOutbound?.['direct']?.downlink).assertEqual(300);
+
+      const sbLogs = parseCoreLog('+0800 2026-11-26 17:30:45 INFO [12 0ms] outbound/vless[proxy]: connection\n2026-11-26 17:30:46 ERROR dial timeout');
+      expect(sbLogs.length).assertEqual(2);
+      expect(sbLogs[0].level).assertEqual('info');
+      expect(sbLogs[0].time).assertEqual('17:30:45');
+      expect(sbLogs[1].level).assertEqual('error');
+      expect(sbLogs[1].message).assertContain('dial timeout');
+    });
+
+    it('builds isolated sing-box delay test config for hysteria2 and resolves effective core bidirectionally', 0, () => {
+      const hy2 = '{"protocol":"hysteria2","settings":{"servers":[{"address":"hy2.example.com","port":443,"password":"pw","sni":"hy2.example.com"}]}}';
+      const mkcp = '{"protocol":"vmess","settings":{"vnext":[{"address":"kcp.example.com","port":10086,"users":[{"id":"11111111-1111-1111-1111-111111111111","security":"auto"}]}]},"streamSettings":{"network":"kcp"}}';
+      const xhttp = '{"protocol":"vless","settings":{"vnext":[{"address":"x.example.com","port":443,"users":[{"id":"11111111-1111-1111-1111-111111111111","encryption":"none"}]}]},"streamSettings":{"network":"xhttp"}}';
+
+      const sbDelay = buildSingboxDelayTestConfig(hy2, 'outbound');
+      expect(sbDelay.ok).assertTrue();
+      expect(sbDelay.configJson).assertContain('"type":"hysteria2"');
+      expect(sbDelay.configJson).assertContain('"inbounds":[]');
+      expect(sbDelay.configJson).assertContain('"disabled":true');
+
+      expect(configRequiresSingbox(hy2, 'outbound')).assertTrue();
+      expect(configRequiresSingbox(mkcp, 'outbound')).assertFalse();
+      expect(isXrayOnlyNetwork('kcp')).assertTrue();
+      expect(isXrayOnlyNetwork('xhttp')).assertTrue();
+      expect(isXrayOnlyNetwork('ws')).assertFalse();
+
+      // 双向无感内核分流：Xray 偏好 + Hysteria2 -> sing-box；sing-box 偏好 + mKCP/XHTTP -> Xray；通用协议尊重偏好
+      expect(resolveEffectiveCoreType(CORE_TYPE_XRAY, hy2, 'outbound')).assertEqual(CORE_TYPE_SINGBOX);
+      expect(resolveEffectiveCoreType(CORE_TYPE_SINGBOX, mkcp, 'outbound')).assertEqual(CORE_TYPE_XRAY);
+      expect(resolveEffectiveCoreType(CORE_TYPE_SINGBOX, xhttp, 'outbound')).assertEqual(CORE_TYPE_XRAY);
+      expect(resolveEffectiveCoreType(CORE_TYPE_XRAY, TROJAN_OUTBOUND, 'outbound')).assertEqual(CORE_TYPE_XRAY);
+      expect(resolveEffectiveCoreType(CORE_TYPE_SINGBOX, TROJAN_OUTBOUND, 'outbound')).assertEqual(CORE_TYPE_SINGBOX);
+      expect(resolveEffectiveCoreType(CORE_TYPE_SINGBOX, FULL_XRAY_CONFIG, 'full')).assertEqual(CORE_TYPE_XRAY);
+      expect(resolveEffectiveCoreType(CORE_TYPE_XRAY, '{"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}', 'full')).assertEqual(CORE_TYPE_SINGBOX);
     });
   });
 }
