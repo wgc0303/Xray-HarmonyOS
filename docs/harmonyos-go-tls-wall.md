@@ -11,16 +11,14 @@
 > libXray `20d70a98` / xray-core `v1.250803.0` 钉版、`libxray.so` 导出 4 个符号，都是当时的
 > 状态，推理过程保留不改。
 >
-> **现状（2026-09）**：
+> **现状（2026-11）**：
 >
-> - 工具链换成第三方 fork [star4277/ohos-go](https://github.com/star4277/ohos-go)
->   **v1.26.5-beta1**（go1.26.5，同样带 `openharmony` 端口 + arm64 TLSDESC），默认放在
->   `~/hey-ohos-build/ohos-go-1.26.5`。本文的 TLS 结论不变，仍是 `GOOS=openharmony` + TLSDESC。
-> - libXray 升到 **v26.7.28**，从其自带的 `cgo_bridge/` 编 c-shared，`libxray.so` 只导出
->   `CGoInvoke` / `CGoFree`（所有方法经 `CGoInvoke` 分发）。
-> - sing-box v1.12.25、tun2socks adapter 用同一套工具链编；数据面仍是 §7 的 tun2socks。
-> - 迁到 v26.7.28 后遇到的那次 VPN 启动崩溃与 TLS 无关，是 `dlopen` 后 `setenv` 抢
->   `environ`，见 [`building-native-cores.md` §5](building-native-cores.md)。
+> - 工具链升级至 [star4277/ohos-go](https://github.com/star4277/ohos-go)（**`go1.27.4-ohos`**，带
+>   `openharmony` 端口 + arm64 TLSDESC），默认放在 `~/hey-ohos-build/ohos-go`。本文的 TLS 结论不变，
+>   仍是 `GOOS=openharmony` + TLSDESC。
+> - `libxray.so` 升至 `Xray-core v26.11.9` + `libXray` API v3（`cgo_bridge/`，仅导出 `CGoInvoke` / `CGoFree`）。
+> - `libsingbox.so` 升至 `sing-box v1.14.4+`（`libsingbox/` 直连 `box.New`，导出 7 个 `CGo*` 符号）；数据面仍是 §7 的 tun2socks / hev。
+> - `dlopen` 后 `setenv` 竞争 `environ` 的约束与防护见 [`building-native-cores.md` §5](building-native-cores.md)。
 >
 > 现役构建步骤、导出集和产物校验见 [`building-native-cores.md`](building-native-cores.md)。
 

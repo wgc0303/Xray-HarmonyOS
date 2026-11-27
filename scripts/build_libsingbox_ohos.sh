@@ -20,7 +20,7 @@ EXPORTS_FILE="${WORK_DIR}/libsingbox.exports"
 SINGBOX_VERSION="${SINGBOX_VERSION:-1.14.4}"
 GO_LDFLAGS_DEFAULT="-s -w -checklinkname=0 -X github.com/sagernet/sing-box/constant.Version=${SINGBOX_VERSION} -linkmode external -extldflags \"-Wl,--version-script=${EXPORTS_FILE} -Wl,-z,lazy\""
 
-OHOS_GO_FORK="${OHOS_GO_FORK:-${HOME}/hey-ohos-build/ohos-go-1.26.5}"
+OHOS_GO_FORK="${OHOS_GO_FORK:-${HOME}/hey-ohos-build/ohos-go}"
 # ⚠️ 不能加 netgo：openharmony 的 net 端口需要 cgo，加了会报 _C_getifaddrs undefined。
 GO_TAGS="${GO_TAGS:-with_gvisor with_utls with_clash_api with_quic with_wireguard}"
 if [[ -x "${OHOS_GO_FORK}/bin/go" ]]; then

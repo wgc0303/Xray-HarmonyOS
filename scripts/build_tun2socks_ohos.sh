@@ -29,8 +29,8 @@ WORK_DIR="${ROOT_DIR}/build/native/libheytun2socks-ohos"
 OUT_DIR="${ROOT_DIR}/entry/src/main/cpp/prebuilt/arm64-v8a"
 GO_LDFLAGS_DEFAULT="-s -w -checklinkname=0"
 
-# OHOS Go 工具链（star4277/ohos-go v1.26.5-beta1，go1.26.5），覆盖请设 OHOS_GO_FORK。
-OHOS_GO_FORK="${OHOS_GO_FORK:-${HOME}/hey-ohos-build/ohos-go-1.26.5}"
+# OHOS Go 工具链（star4277/ohos-go，go1.27.4-ohos），覆盖请设 OHOS_GO_FORK。
+OHOS_GO_FORK="${OHOS_GO_FORK:-${HOME}/hey-ohos-build/ohos-go}"
 
 mkdir -p "${WORK_DIR}" "${OUT_DIR}"
 
